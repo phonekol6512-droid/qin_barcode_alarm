@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const MethodChannel kAlarm = MethodChannel('com.phonekol.alarm/native');
@@ -123,7 +122,6 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   int _minute = 0;
   bool _enabled = false;
   bool _ringing = false;
-  bool _enrollingBarcode = false;
   String _savedBarcode = '';
   String _statusMsg = '';
   Timer? _volGuard;
@@ -133,7 +131,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     super.initState();
     kAlarm.setMethodCallHandler((call) async {
       if (call.method == 'onAlarmFired') {
-        _enterRingingMode();
+        await _enterRingingMode();
       }
     });
     _boot();
@@ -162,42 +160,41 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     });
     final fired = await kAlarm.invokeMethod<bool>('consumePendingTrigger') ?? false;
     if (fired) {
-      _enterRingingMode();
+      await _enterRingingMode();
     }
   }
 
-  void _enterRingingMode() {
+  Future<void> _scanToEnroll() async {
+    final code =
+        await kAlarm.invokeMethod<String>('scanBarcode', {'expected': ''}) ?? '';
+    if (code.trim().isNotEmpty) {
+      await _saveBarcode(code);
+    }
+  }
+
+  Future<void> _enterRingingMode() async {
     setState(() {
       _ringing = true;
-      _enrollingBarcode = false;
       _statusMsg = 'סרקו את הברקוד השמור כדי לכבות את הצלצול';
     });
-    kAlarm.invokeMethod('startRing');
+    unawaited(kAlarm.invokeMethod('startRing'));
     _volGuard?.cancel();
     _volGuard = Timer.periodic(const Duration(seconds: 2), (_) {
       if (_ringing) {
         kAlarm.invokeMethod('boostVolume');
       }
     });
+    await _launchUnlockScanner();
   }
 
-  Future<void> _saveBarcode(String code) async {
-    final clean = code.trim();
-    if (clean.isEmpty) return;
-    final p = await SharedPreferences.getInstance();
-    await p.setString('ba_code', clean);
-    _manualCtrl.text = clean;
-    setState(() {
-      _savedBarcode = clean;
-      _enrollingBarcode = false;
-      _statusMsg = 'הברקוד נשמר: $clean';
-    });
-  }
-
-  Future<void> _onScanDuringAlarm(String scanned) async {
-    final clean = scanned.trim();
-    if (clean.isEmpty) return;
-    if (_savedBarcode.isEmpty || clean == _savedBarcode) {
+  Future<void> _launchUnlockScanner() async {
+    final code = await kAlarm.invokeMethod<String>(
+          'scanBarcode',
+          {'expected': _savedBarcode},
+        ) ??
+        '';
+    if (code.trim().isNotEmpty &&
+        (_savedBarcode.isEmpty || code.trim() == _savedBarcode)) {
       _volGuard?.cancel();
       await kAlarm.invokeMethod('stopRing');
       if (_enabled) {
@@ -212,12 +209,20 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
           _statusMsg = 'בוקר טוב! הברקוד זוהה והשעון כובה';
         });
       }
-    } else {
-      if (mounted) {
-        setState(() {
-          _statusMsg = 'ברקוד שגוי ($clean) — צריך את הברקוד השמור';
-        });
-      }
+    }
+  }
+
+  Future<void> _saveBarcode(String code) async {
+    final clean = code.trim();
+    if (clean.isEmpty) return;
+    final p = await SharedPreferences.getInstance();
+    await p.setString('ba_code', clean);
+    _manualCtrl.text = clean;
+    if (mounted) {
+      setState(() {
+        _savedBarcode = clean;
+        _statusMsg = 'הברקוד נשמר בהצלחה: $clean';
+      });
     }
   }
 
@@ -241,7 +246,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   Future<void> _toggleAlarm() async {
     if (_savedBarcode.isEmpty && !_enabled) {
       setState(() {
-        _statusMsg = 'קודם סרקו או הגדירו ברקוד לכיבוי השעון';
+        _statusMsg = 'קודם סרקו או הקלידו ברקוד לכיבוי השעון';
       });
       return;
     }
@@ -302,92 +307,37 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
         child: Scaffold(
           backgroundColor: const Color(0xFF1A060B),
           body: SafeArea(
-            child: Column(
-              children: [
-                const SizedBox(height: 12),
-                Text(
-                  '${fmtTwo(_hour)}:${fmtTwo(_minute)} • לקום!',
-                  style: const TextStyle(
-                    fontSize: 28,
-                    fontWeight: FontWeight.w900,
-                    color: Color(0xFFF472B6),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  child: Text(
-                    _statusMsg,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(20),
-                    child: MobileScanner(
-                      onDetect: (cap) {
-                        for (final b in cap.barcodes) {
-                          final v = b.rawValue;
-                          if (v != null && v.isNotEmpty) {
-                            _onScanDuringAlarm(v);
-                            break;
-                          }
-                        }
-                      },
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    if (_enrollingBarcode) {
-      return Scaffold(
-        body: SafeArea(
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Row(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Expanded(
-                      child: Text(
-                        'כוונו את המצלמה לברקוד שתרצו לשמור',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                    Text(
+                      '${fmtTwo(_hour)}:${fmtTwo(_minute)} • לקום!',
+                      style: const TextStyle(
+                        fontSize: 28,
+                        fontWeight: FontWeight.w900,
+                        color: Color(0xFFF472B6),
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    Text(
+                      _statusMsg,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 18),
                     _chipBtn(
-                      'ביטול',
-                      Icons.close_rounded,
-                      () => setState(() => _enrollingBarcode = false),
+                      'פתח מצלמה לסריקת הברקוד',
+                      Icons.qr_code_scanner_rounded,
+                      _launchUnlockScanner,
+                      active: true,
                     ),
                   ],
                 ),
               ),
-              Expanded(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: MobileScanner(
-                    onDetect: (cap) {
-                      for (final b in cap.barcodes) {
-                        final v = b.rawValue;
-                        if (v != null && v.isNotEmpty) {
-                          _saveBarcode(v);
-                          break;
-                        }
-                      }
-                    },
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-            ],
+            ),
           ),
         ),
       );
@@ -492,7 +442,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                       _chipBtn(
                         'סרוק ברקוד חדש במצלמה',
                         Icons.qr_code_scanner_rounded,
-                        () => setState(() => _enrollingBarcode = true),
+                        _scanToEnroll,
                         active: true,
                       ),
                       if (_savedBarcode.isNotEmpty)
