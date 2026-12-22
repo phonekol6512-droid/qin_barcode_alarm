@@ -22,7 +22,7 @@ jobs:
           cache: true
       - uses: gradle/actions/setup-gradle@v4
       - run: flutter create --platforms=android --org com.phonekol.alarm .
-      - name: Configure native alarm engine, permissions, lock-screen wake, and keystore
+      - name: Configure offline native alarm engine, bundled barcode model, lock-screen wake, and keystore
         run: |
           python3 - << 'EOF'
           import re
@@ -283,6 +283,21 @@ jobs:
           }
           """.replace("__PKG__", pkg_line)
               kt_path.write_text(main_code, encoding="utf-8")
+
+          for gp in [Path("android/app/build.gradle.kts"), Path("android/app/build.gradle")]:
+              if gp.exists():
+                  gtxt = gp.read_text(encoding="utf-8")
+                  dep = (
+                      'implementation("com.google.mlkit:barcode-scanning:17.3.0")'
+                      if gp.suffix == ".kts"
+                      else "implementation 'com.google.mlkit:barcode-scanning:17.3.0'"
+                  )
+                  if "com.google.mlkit:barcode-scanning" not in gtxt:
+                      if "dependencies {" in gtxt:
+                          gtxt = gtxt.replace("dependencies {", f"dependencies {{\n    {dep}", 1)
+                      else:
+                          gtxt += f"\ndependencies {{\n    {dep}\n}}\n"
+                      gp.write_text(gtxt, encoding="utf-8")
           EOF
           mkdir -p "$HOME/.android"
           rm -f "$HOME/.android/debug.keystore"
@@ -299,5 +314,5 @@ jobs:
         with:
           tag_name: latest
           name: שעון ברקוד APK
-          body: שעון מעורר לחצי טאץ׳ שנכבה רק בסריקת הברקוד האישי
+          body: שעון מעורר אופליין לחצי טאץ׳ שנכבה רק בסריקת הברקוד האישי
           files: BarcodeAlarm.apk
