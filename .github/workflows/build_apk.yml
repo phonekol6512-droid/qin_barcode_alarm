@@ -22,7 +22,7 @@ jobs:
           cache: true
       - uses: gradle/actions/setup-gradle@v4
       - run: flutter create --platforms=android --org com.phonekol.alarm .
-      - name: Configure Alarm service, ZXing scanner with Focus/Torch buttons, icon, and keystore
+      - name: Configure Alarm service, real Focus + Reload scanner, custom ringtone picker, haptics, and icon
         run: |
           python3 - << 'EOF'
           import math
@@ -46,6 +46,8 @@ jobs:
               '    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>\n'
               '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>\n'
               '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
+              '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>\n'
+              '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>\n'
               '    <application'
           )
           txt = txt.replace("<application", perms, 1)
@@ -88,6 +90,7 @@ jobs:
           import android.media.AudioManager
           import android.media.MediaPlayer
           import android.media.RingtoneManager
+          import android.net.Uri
           import android.os.Build
           import android.os.Handler
           import android.os.IBinder
@@ -105,6 +108,17 @@ jobs:
                   @Volatile var isRinging = false
                   @Volatile var activeAlarmId = ""
                   @Volatile var activeAlarmLabel = "שעון מעורר"
+                  @Volatile var activeSound = "alarm"
+
+                  fun resolveSoundUri(soundKey: String): Uri? {
+                      return when {
+                          soundKey.startsWith("content://") || soundKey.startsWith("file://") -> Uri.parse(soundKey)
+                          soundKey == "ringtone" -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                          soundKey == "notification" -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                          else -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                              ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                      }
+                  }
               }
 
               private var player: MediaPlayer? = null
@@ -130,8 +144,10 @@ jobs:
                   }
                   val id = intent?.getStringExtra("alarmId") ?: activeAlarmId
                   val label = intent?.getStringExtra("label")?.ifBlank { "שעון מעורר" } ?: "שעון מעורר"
+                  val sound = intent?.getStringExtra("sound")?.ifBlank { "alarm" } ?: "alarm"
                   activeAlarmId = id
                   activeAlarmLabel = label
+                  activeSound = sound
 
                   ensureChannel()
                   val openIntent = Intent(this, MainActivity::class.java).apply {
@@ -166,7 +182,7 @@ jobs:
                       .build()
 
                   startForeground(NOTIF_ID, notif)
-                  startAlarm()
+                  startAlarm(sound)
                   try { startActivity(openIntent) } catch (_: Exception) {}
                   return START_STICKY
               }
@@ -197,7 +213,7 @@ jobs:
                   } catch (_: Exception) {}
               }
 
-              private fun startAlarm() {
+              private fun startAlarm(soundKey: String) {
                   if (isRinging) return
                   isRinging = true
                   try {
@@ -213,9 +229,9 @@ jobs:
                   handler.removeCallbacks(volKeeper)
                   handler.postDelayed(volKeeper, 1800L)
 
+                  val uri = resolveSoundUri(soundKey)
+                      ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                   try {
-                      val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                       player = MediaPlayer().apply {
                           setAudioAttributes(
                               AudioAttributes.Builder()
@@ -228,7 +244,23 @@ jobs:
                           prepare()
                           start()
                       }
-                  } catch (_: Exception) {}
+                  } catch (_: Exception) {
+                      try {
+                          val fb = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                          player = MediaPlayer().apply {
+                              setAudioAttributes(
+                                  AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_ALARM)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                      .build()
+                              )
+                              setDataSource(applicationContext, fb)
+                              isLooping = true
+                              prepare()
+                              start()
+                          }
+                      } catch (_: Exception) {}
+                  }
 
                   try {
                       @Suppress("DEPRECATION")
@@ -278,7 +310,15 @@ jobs:
           import java.util.Calendar
 
           object AlarmScheduler {
-              fun scheduleOne(context: Context, reqCode: Int, alarmId: String, label: String, hour: Int, minute: Int) {
+              fun scheduleOne(
+                  context: Context,
+                  reqCode: Int,
+                  alarmId: String,
+                  label: String,
+                  hour: Int,
+                  minute: Int,
+                  sound: String
+              ) {
                   val cal = Calendar.getInstance().apply {
                       set(Calendar.HOUR_OF_DAY, hour)
                       set(Calendar.MINUTE, minute)
@@ -291,6 +331,7 @@ jobs:
                   val i = Intent(context, AlarmReceiver::class.java).apply {
                       putExtra("alarmId", alarmId)
                       putExtra("label", label)
+                      putExtra("sound", sound)
                   }
                   val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                       (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
@@ -315,6 +356,7 @@ jobs:
                       action = AlarmService.ACTION_START
                       putExtra("alarmId", intent?.getStringExtra("alarmId") ?: "")
                       putExtra("label", intent?.getStringExtra("label") ?: "שעון מעורר")
+                      putExtra("sound", intent?.getStringExtra("sound") ?: "alarm")
                   }
                   if (Build.VERSION.SDK_INT >= 26) {
                       context.startForegroundService(svc)
@@ -339,7 +381,8 @@ jobs:
                           val label = o.optString("label", "שעון מעורר")
                           val hour = o.optInt("hour", 7)
                           val minute = o.optInt("minute", 0)
-                          AlarmScheduler.scheduleOne(context, reqCode, id, label, hour, minute)
+                          val sound = o.optString("sound", "alarm")
+                          AlarmScheduler.scheduleOne(context, reqCode, id, label, hour, minute, sound)
                       }
                   } catch (_: Exception) {}
               }
@@ -356,6 +399,7 @@ jobs:
           import android.graphics.Color
           import android.graphics.Paint
           import android.graphics.Path
+          import android.graphics.Rect
           import android.graphics.RectF
           import android.graphics.drawable.GradientDrawable
           import android.hardware.Camera
@@ -445,24 +489,26 @@ jobs:
           @Suppress("DEPRECATION")
           class ScanActivity : Activity(), SurfaceHolder.Callback, Camera.PreviewCallback {
               private var camera: Camera? = null
+              private var activeHolder: SurfaceHolder? = null
               private var statusView: TextView? = null
               private var torchBtn: Button? = null
               private val reader = MultiFormatReader()
               private var allowedCodes: Set<String> = emptySet()
               private var photoMode = false
               private var hintText = ""
+              private var defaultPrompt = ""
               private var torchOn = false
               private var done = false
               private var lastDecodeMs = 0L
 
               private fun styleControlButton(btn: Button, accent: Int) {
                   btn.setTextColor(Color.WHITE)
-                  btn.textSize = 14f
+                  btn.textSize = 13f
                   btn.isAllCaps = false
-                  btn.setPadding(24, 18, 24, 18)
+                  btn.setPadding(16, 16, 16, 16)
                   btn.background = GradientDrawable().apply {
                       setColor(0xDD0D1628.toInt())
-                      cornerRadius = 28f
+                      cornerRadius = 26f
                       setStroke(3, accent)
                   }
               }
@@ -492,6 +538,12 @@ jobs:
                   allowedCodes = rawAllowed.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
                   photoMode = intent.getBooleanExtra("photoMode", false)
                   hintText = intent.getStringExtra("hintText") ?: ""
+                  defaultPrompt = when {
+                      hintText.isNotEmpty() -> hintText
+                      photoMode -> "מקמו את התמונה ולחצו על צלם"
+                      allowedCodes.isEmpty() -> "מקמו את הברקוד בתוך המסגרת לשמירה"
+                      else -> "סרקו את הברקוד השמור בתוך המסגרת"
+                  }
 
                   val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
                   val sv = SurfaceView(this)
@@ -501,43 +553,62 @@ jobs:
                       root.addView(ScannerOverlayView(this), FrameLayout.LayoutParams(-1, -1))
                   }
 
-                  val tv = TextView(this).apply {
-                      text = when {
-                          hintText.isNotEmpty() -> hintText
-                          photoMode -> "מקמו את התמונה ולחצו על כפתור הצילום"
-                          allowedCodes.isEmpty() -> "מקמו את הברקוד בתוך המסגרת לשמירה"
-                          else -> "סרקו את הברקוד השמור בתוך המסגרת"
-                      }
-                      setTextColor(Color.WHITE)
+                  val topBar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
                       setBackgroundColor(0xCC04070D.toInt())
-                      textSize = 15f
+                      setPadding(16, 20, 16, 20)
+                  }
+                  val backBtn = Button(this).apply {
+                      text = "← חזור"
+                      styleControlButton(this, Color.parseColor("#64748B"))
+                      setOnClickListener {
+                          setResult(Activity.RESULT_CANCELED)
+                          finish()
+                      }
+                  }
+                  topBar.addView(backBtn, LinearLayout.LayoutParams(-2, -2))
+
+                  val tv = TextView(this).apply {
+                      text = defaultPrompt
+                      setTextColor(Color.WHITE)
+                      textSize = 14f
                       gravity = Gravity.CENTER
-                      setPadding(24, 30, 24, 30)
+                      setPadding(16, 4, 8, 4)
                   }
                   statusView = tv
-                  root.addView(tv, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+                  topBar.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
+                  root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
                   val bar = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER
-                      setPadding(20, 20, 20, 34)
+                      setPadding(14, 16, 14, 28)
                   }
 
                   val focusBtn = Button(this).apply {
                       text = "פוקוס"
                       styleControlButton(this, Color.parseColor("#38BDF8"))
-                      setOnClickListener { triggerAutoFocus() }
+                      setOnClickListener { triggerHardAutoFocus() }
                   }
-                  val fParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(8, 0, 8, 0) }
+                  val fParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(6, 0, 6, 0) }
                   bar.addView(focusBtn, fParams)
 
+                  val reloadBtn = Button(this).apply {
+                      text = "רענן"
+                      styleControlButton(this, Color.parseColor("#A855F7"))
+                      setOnClickListener { reloadCamera() }
+                  }
+                  val rParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(6, 0, 6, 0) }
+                  bar.addView(reloadBtn, rParams)
+
                   val tBtn = Button(this).apply {
-                      text = "פנס: כבוי"
+                      text = if (torchOn) "פנס: דולק" else "פנס: כבוי"
                       styleControlButton(this, Color.parseColor("#F59E0B"))
                       setOnClickListener { toggleTorch() }
                   }
                   torchBtn = tBtn
-                  val tParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(8, 0, 8, 0) }
+                  val tParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(6, 0, 6, 0) }
                   bar.addView(tBtn, tParams)
 
                   if (photoMode) {
@@ -546,7 +617,7 @@ jobs:
                           styleControlButton(this, Color.parseColor("#10B981"))
                           setOnClickListener { capturePhotoAndFinish() }
                       }
-                      val sParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(8, 0, 8, 0) }
+                      val sParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(6, 0, 6, 0) }
                       bar.addView(snapBtn, sParams)
                   }
 
@@ -559,20 +630,56 @@ jobs:
                       if (photoMode) {
                           capturePhotoAndFinish()
                       } else {
-                          toggleTorch()
+                          triggerHardAutoFocus()
                       }
                       return true
                   }
-                  if (keyCode == KeyEvent.KEYCODE_BACK && (allowedCodes.isNotEmpty() || photoMode)) {
+                  if (keyCode == KeyEvent.KEYCODE_BACK) {
+                      setResult(Activity.RESULT_CANCELED)
+                      finish()
                       return true
                   }
                   return super.onKeyDown(keyCode, event)
               }
 
-              private fun triggerAutoFocus() {
+              private fun triggerHardAutoFocus() {
+                  val cam = camera ?: return
                   try {
-                      camera?.autoFocus { _, _ -> }
-                  } catch (_: Exception) {}
+                      cam.cancelAutoFocus()
+                      val p = cam.parameters
+                      val supported = p.supportedFocusModes
+                      if (supported != null) {
+                          when {
+                              supported.contains(Camera.Parameters.FOCUS_MODE_AUTO) ->
+                                  p.focusMode = Camera.Parameters.FOCUS_MODE_AUTO
+                              supported.contains(Camera.Parameters.FOCUS_MODE_MACRO) ->
+                                  p.focusMode = Camera.Parameters.FOCUS_MODE_MACRO
+                          }
+                      }
+                      if (p.maxNumFocusAreas > 0) {
+                          val center = listOf(Camera.Area(Rect(-350, -350, 350, 350), 1000))
+                          p.focusAreas = center
+                          if (p.maxNumMeteringAreas > 0) {
+                              p.meteringAreas = center
+                          }
+                      }
+                      cam.parameters = p
+                      runOnUiThread { statusView?.text = "ממקד מצלמה..." }
+                      cam.autoFocus { success, _ ->
+                          runOnUiThread {
+                              statusView?.text = if (success) "פוקוס ננעל — $defaultPrompt" else defaultPrompt
+                          }
+                      }
+                  } catch (_: Exception) {
+                      reloadCamera()
+                  }
+              }
+
+              private fun reloadCamera() {
+                  val h = activeHolder ?: return
+                  releaseCam()
+                  runOnUiThread { statusView?.text = "טוען מצלמה מחדש..." }
+                  openCameraWithHolder(h)
               }
 
               private fun toggleTorch() {
@@ -609,7 +716,7 @@ jobs:
                   }
               }
 
-              override fun surfaceCreated(holder: SurfaceHolder) {
+              private fun openCameraWithHolder(holder: SurfaceHolder) {
                   try {
                       val cam = Camera.open()
                       camera = cam
@@ -624,16 +731,14 @@ jobs:
                       val focusModes = params.supportedFocusModes
                       if (focusModes != null) {
                           when {
-                              focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE) ->
-                                  params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE
-                              focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO) ->
-                                  params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO
                               focusModes.contains(Camera.Parameters.FOCUS_MODE_AUTO) ->
                                   params.focusMode = Camera.Parameters.FOCUS_MODE_AUTO
+                              focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE) ->
+                                  params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE
                           }
                       }
-                      if (params.isAutoExposureLockSupported) {
-                          params.autoExposureLock = false
+                      if (torchOn && params.supportedFlashModes?.contains(Camera.Parameters.FLASH_MODE_TORCH) == true) {
+                          params.flashMode = Camera.Parameters.FLASH_MODE_TORCH
                       }
                       cam.parameters = params
                       cam.setDisplayOrientation(90)
@@ -642,9 +747,16 @@ jobs:
                           cam.setPreviewCallback(this)
                       }
                       cam.startPreview()
+                      runOnUiThread { statusView?.text = defaultPrompt }
+                      try { cam.autoFocus { _, _ -> } } catch (_: Exception) {}
                   } catch (e: Exception) {
                       statusView?.text = "שגיאה בפתיחת מצלמה: ${e.message ?: "לא זמינה"}"
                   }
+              }
+
+              override fun surfaceCreated(holder: SurfaceHolder) {
+                  activeHolder = holder
+                  openCameraWithHolder(holder)
               }
 
               override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
@@ -745,9 +857,15 @@ jobs:
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
           import android.hardware.SensorManager
+          import android.media.Ringtone
+          import android.media.RingtoneManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.VibrationEffect
+          import android.os.Vibrator
           import android.view.WindowManager
           import androidx.core.app.ActivityCompat
           import androidx.core.content.ContextCompat
@@ -759,9 +877,13 @@ jobs:
           class MainActivity : FlutterActivity(), SensorEventListener {
               private val CHANNEL = "com.phonekol.alarm/native"
               private val SCAN_REQ = 8201
+              private val AUDIO_REQ = 8202
               private var channel: MethodChannel? = null
               private var pendingScanResult: MethodChannel.Result? = null
+              private var pendingAudioResult: MethodChannel.Result? = null
               private var sensorManager: SensorManager? = null
+              private var previewTone: Ringtone? = null
+              private val uiHandler = Handler(Looper.getMainLooper())
               private var lastShakeMs = 0L
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -791,13 +913,27 @@ jobs:
                   val z = event.values[2]
                   val g = sqrt((x * x + y * y + z * z).toDouble()) / SensorManager.GRAVITY_EARTH
                   val now = System.currentTimeMillis()
-                  if (g > 2.15 && now - lastShakeMs > 280L) {
+                  if (g > 2.05 && now - lastShakeMs > 260L) {
                       lastShakeMs = now
+                      vibratePulse(65L)
                       runOnUiThread { channel?.invokeMethod("onShake", null) }
                   }
               }
 
               override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+              private fun vibratePulse(ms: Long) {
+                  try {
+                      @Suppress("DEPRECATION")
+                      val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+                      } else {
+                          @Suppress("DEPRECATION")
+                          v.vibrate(ms)
+                      }
+                  } catch (_: Exception) {}
+              }
 
               override fun onNewIntent(intent: Intent) {
                   super.onNewIntent(intent)
@@ -847,6 +983,34 @@ jobs:
                               }
                               result.success(true)
                           }
+                          "vibrateShort" -> {
+                              val ms = (call.argument<Int>("ms") ?: 45).toLong()
+                              vibratePulse(ms)
+                              result.success(true)
+                          }
+                          "previewSound" -> {
+                              val key = call.argument<String>("sound") ?: "alarm"
+                              try {
+                                  previewTone?.stop()
+                                  val uri = AlarmService.resolveSoundUri(key)
+                                  val r = RingtoneManager.getRingtone(applicationContext, uri)
+                                  previewTone = r
+                                  r?.play()
+                                  uiHandler.postDelayed({
+                                      try { if (previewTone === r) r?.stop() } catch (_: Exception) {}
+                                  }, 2200L)
+                              } catch (_: Exception) {}
+                              result.success(true)
+                          }
+                          "pickAudioFile" -> {
+                              pendingAudioResult = result
+                              val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                  addCategory(Intent.CATEGORY_OPENABLE)
+                                  type = "audio/*"
+                                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                              }
+                              startActivityForResult(intent, AUDIO_REQ)
+                          }
                           "scanBarcode" -> {
                               val allowed = call.argument<List<String>>("allowed") ?: emptyList()
                               val photoMode = call.argument<Boolean>("photoMode") ?: false
@@ -865,7 +1029,8 @@ jobs:
                               val label = call.argument<String>("label") ?: "שעון מעורר"
                               val hour = call.argument<Int>("hour") ?: 7
                               val minute = call.argument<Int>("minute") ?: 0
-                              AlarmScheduler.scheduleOne(this, reqCode, alarmId, label, hour, minute)
+                              val sound = call.argument<String>("sound") ?: "alarm"
+                              AlarmScheduler.scheduleOne(this, reqCode, alarmId, label, hour, minute, sound)
                               result.success(true)
                           }
                           "cancelAlarm" -> {
@@ -879,6 +1044,7 @@ jobs:
                                   action = AlarmService.ACTION_START
                                   putExtra("alarmId", call.argument<String>("alarmId") ?: "")
                                   putExtra("label", call.argument<String>("label") ?: "שעון מעורר")
+                                  putExtra("sound", call.argument<String>("sound") ?: "alarm")
                               }
                               if (Build.VERSION.SDK_INT >= 26) {
                                   startForegroundService(svc)
@@ -925,6 +1091,21 @@ jobs:
                       pendingScanResult = null
                       if (resultCode == Activity.RESULT_OK) {
                           cb.success(data?.getStringExtra("barcode") ?: "")
+                      } else {
+                          cb.success("")
+                      }
+                  } else if (requestCode == AUDIO_REQ) {
+                      val cb = pendingAudioResult ?: return
+                      pendingAudioResult = null
+                      val uri = data?.data
+                      if (resultCode == Activity.RESULT_OK && uri != null) {
+                          try {
+                              contentResolver.takePersistableUriPermission(
+                                  uri,
+                                  Intent.FLAG_GRANT_READ_URI_PERMISSION
+                              )
+                          } catch (_: Exception) {}
+                          cb.success(uri.toString())
                       } else {
                           cb.success("")
                       }
@@ -1022,5 +1203,5 @@ jobs:
         with:
           tag_name: latest
           name: שעון מעורר APK
-          body: שעון מעורר אופליין מבית פוֹן קוֹל עם כפתורי פוקוס ופנס, שלבי משימות נפרדים והוראות לברקוד
+          body: שעון מעורר אופליין מבית פוֹן קוֹל עם פוקוס ורענון מצלמה, משימות נפרדות לכל שעון, צלילים ואנימציות
           files: SmartAlarm.apk
