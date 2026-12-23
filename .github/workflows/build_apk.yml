@@ -22,7 +22,7 @@ jobs:
           cache: true
       - uses: gradle/actions/setup-gradle@v4
       - run: flutter create --platforms=android --org com.phonekol.alarm .
-      - name: Configure Alarm service, enhanced ZXing scanner, custom icon, and keystore
+      - name: Configure Alarm service, ZXing scanner with Focus/Torch buttons, icon, and keystore
         run: |
           python3 - << 'EOF'
           import math
@@ -357,6 +357,7 @@ jobs:
           import android.graphics.Paint
           import android.graphics.Path
           import android.graphics.RectF
+          import android.graphics.drawable.GradientDrawable
           import android.hardware.Camera
           import android.os.Bundle
           import android.view.Gravity
@@ -365,7 +366,9 @@ jobs:
           import android.view.SurfaceView
           import android.view.View
           import android.view.WindowManager
+          import android.widget.Button
           import android.widget.FrameLayout
+          import android.widget.LinearLayout
           import android.widget.TextView
           import com.google.zxing.BarcodeFormat
           import com.google.zxing.BinaryBitmap
@@ -400,7 +403,7 @@ jobs:
                   val w = width.toFloat()
                   val h = height.toFloat()
                   val boxW = w * 0.80f
-                  val boxH = minOf(w, h) * 0.56f
+                  val boxH = minOf(w, h) * 0.54f
                   val left = (w - boxW) / 2f
                   val top = (h - boxH) / 2f
                   val right = left + boxW
@@ -443,12 +446,26 @@ jobs:
           class ScanActivity : Activity(), SurfaceHolder.Callback, Camera.PreviewCallback {
               private var camera: Camera? = null
               private var statusView: TextView? = null
+              private var torchBtn: Button? = null
               private val reader = MultiFormatReader()
               private var allowedCodes: Set<String> = emptySet()
               private var photoMode = false
+              private var hintText = ""
               private var torchOn = false
               private var done = false
               private var lastDecodeMs = 0L
+
+              private fun styleControlButton(btn: Button, accent: Int) {
+                  btn.setTextColor(Color.WHITE)
+                  btn.textSize = 14f
+                  btn.isAllCaps = false
+                  btn.setPadding(24, 18, 24, 18)
+                  btn.background = GradientDrawable().apply {
+                      setColor(0xDD0D1628.toInt())
+                      cornerRadius = 28f
+                      setStroke(3, accent)
+                  }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -474,6 +491,7 @@ jobs:
                   val rawAllowed = intent.getStringArrayListExtra("allowed") ?: arrayListOf()
                   allowedCodes = rawAllowed.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
                   photoMode = intent.getBooleanExtra("photoMode", false)
+                  hintText = intent.getStringExtra("hintText") ?: ""
 
                   val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
                   val sv = SurfaceView(this)
@@ -485,26 +503,54 @@ jobs:
 
                   val tv = TextView(this).apply {
                       text = when {
-                          photoMode -> "לחץ על OK או על המסך לצילום התמונה"
-                          allowedCodes.isEmpty() -> "מקם ברקוד במסגרת • הקשה לפוקוס • OK לפנס"
-                          else -> "סרוק אחד הברקודים השמורים • הקשה לפוקוס • OK לפנס"
+                          hintText.isNotEmpty() -> hintText
+                          photoMode -> "מקמו את התמונה ולחצו על כפתור הצילום"
+                          allowedCodes.isEmpty() -> "מקמו את הברקוד בתוך המסגרת לשמירה"
+                          else -> "סרקו את הברקוד השמור בתוך המסגרת"
                       }
                       setTextColor(Color.WHITE)
-                      setBackgroundColor(0xC004070D.toInt())
-                      textSize = 14.5f
+                      setBackgroundColor(0xCC04070D.toInt())
+                      textSize = 15f
                       gravity = Gravity.CENTER
-                      setPadding(20, 26, 20, 26)
+                      setPadding(24, 30, 24, 30)
                   }
                   statusView = tv
                   root.addView(tv, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-                  root.setOnClickListener {
-                      if (photoMode) {
-                          capturePhotoAndFinish()
-                      } else {
-                          triggerAutoFocus()
-                      }
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                      setPadding(20, 20, 20, 34)
                   }
+
+                  val focusBtn = Button(this).apply {
+                      text = "פוקוס"
+                      styleControlButton(this, Color.parseColor("#38BDF8"))
+                      setOnClickListener { triggerAutoFocus() }
+                  }
+                  val fParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(8, 0, 8, 0) }
+                  bar.addView(focusBtn, fParams)
+
+                  val tBtn = Button(this).apply {
+                      text = "פנס: כבוי"
+                      styleControlButton(this, Color.parseColor("#F59E0B"))
+                      setOnClickListener { toggleTorch() }
+                  }
+                  torchBtn = tBtn
+                  val tParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(8, 0, 8, 0) }
+                  bar.addView(tBtn, tParams)
+
+                  if (photoMode) {
+                      val snapBtn = Button(this).apply {
+                          text = "צלם"
+                          styleControlButton(this, Color.parseColor("#10B981"))
+                          setOnClickListener { capturePhotoAndFinish() }
+                      }
+                      val sParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(8, 0, 8, 0) }
+                      bar.addView(snapBtn, sParams)
+                  }
+
+                  root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
                   setContentView(root)
               }
 
@@ -538,10 +584,12 @@ jobs:
                           p.flashMode = Camera.Parameters.FLASH_MODE_TORCH
                           cam.parameters = p
                           torchOn = true
+                          torchBtn?.text = "פנס: דולק"
                       } else if (supported.contains(Camera.Parameters.FLASH_MODE_OFF)) {
                           p.flashMode = Camera.Parameters.FLASH_MODE_OFF
                           cam.parameters = p
                           torchOn = false
+                          torchBtn?.text = "פנס: כבוי"
                       }
                   } catch (_: Exception) {}
               }
@@ -697,6 +745,7 @@ jobs:
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
           import android.hardware.SensorManager
+          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.view.WindowManager
@@ -801,10 +850,12 @@ jobs:
                           "scanBarcode" -> {
                               val allowed = call.argument<List<String>>("allowed") ?: emptyList()
                               val photoMode = call.argument<Boolean>("photoMode") ?: false
+                              val hintText = call.argument<String>("hintText") ?: ""
                               pendingScanResult = result
                               val i = Intent(this, ScanActivity::class.java).apply {
                                   putStringArrayListExtra("allowed", ArrayList(allowed))
                                   putExtra("photoMode", photoMode)
+                                  putExtra("hintText", hintText)
                               }
                               startActivityForResult(i, SCAN_REQ)
                           }
@@ -842,6 +893,15 @@ jobs:
                               }
                               startService(svc)
                               result.success(true)
+                          }
+                          "openExternal" -> {
+                              val u = call.argument<String>("url") ?: ""
+                              try {
+                                  startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+                                  result.success(true)
+                              } catch (_: Exception) {
+                                  result.success(false)
+                              }
                           }
                           "getRingState" -> {
                               result.success(
@@ -914,11 +974,9 @@ jobs:
                           r = int(56 * (1 - t) + 244 * t)
                           g = int(189 * (1 - t) + 114 * t)
                           b = int(248 * (1 - t) + 182 * t)
-                      # פעמונים עליונים
                       for bx in (-15.5 * s, 15.5 * s):
                           if math.hypot(dx - bx, dy + 19.5 * s) <= 6.2 * s:
                               r, g, b = 56, 189, 248
-                      # מחוג שעה ומחוג דקה
                       if abs(dx) <= 1.8 * s and dy >= -11.5 * s and dy <= 1.5 * s:
                           r, g, b = 255, 255, 255
                       if dx >= -1.0 * s and dx <= 10.0 * s and abs(dy - dx * 0.45) <= 1.7 * s:
@@ -964,5 +1022,5 @@ jobs:
         with:
           tag_name: latest
           name: שעון מעורר APK
-          body: שעון מעורר אופליין עם לוגו מותאם, שעונים מרובים, שמות ומשימות משולבות
+          body: שעון מעורר אופליין מבית פוֹן קוֹל עם כפתורי פוקוס ופנס, שלבי משימות נפרדים והוראות לברקוד
           files: SmartAlarm.apk
