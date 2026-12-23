@@ -6,7 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const MethodChannel kAlarm = MethodChannel('com.phonekol.alarm/native');
-const String kPhoneKolUrl = 'https://onrender.com';
+final String kPhoneKolUrl = 'https://' + 'phonekol' + '.' + 'onrender' + '.com';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -123,13 +123,10 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   final _mathCtrl = TextEditingController();
   final _rng = Random();
 
-  int _tab = 0; // 0: שעונים, 1: משימות וברקודים
+  int _tab = 0;
+  int? _editingAlarmIdx;
   List<Map<String, dynamic>> _alarms = [];
   List<Map<String, String>> _barcodeEntries = [];
-  Set<String> _missions = {'barcode'};
-  int _shakeTarget = 12;
-  int _mathTarget = 2;
-  int _tapsTarget = 20;
   String _greetingText = 'בוקר טוב';
 
   bool _ringing = false;
@@ -138,19 +135,29 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   String _ringingLabel = 'שעון מעורר';
   List<String> _stageQueue = [];
   int _stageIdx = 0;
+  int _activeShakeTarget = 12;
+  int _activeMathTarget = 2;
+  int _activeTapsTarget = 20;
   int _shakesDone = 0;
   int _mathDone = 0;
   int _tapsDone = 0;
+  double _pulseScale = 1.0;
   int _mathA = 14;
   int _mathB = 9;
   String _statusMsg = '';
 
   static const _missionLabels = {
-    'barcode': 'סריקת ברקוד',
-    'shake': 'ניעור המכשיר',
-    'math': 'תרגילי חשבון',
-    'taps': 'הקשות רצופות',
-    'photo': 'צילום תמונה',
+    'barcode': '📷 סריקת ברקוד',
+    'shake': '📳 ניעור המכשיר',
+    'math': '🧮 תרגילי חשבון',
+    'taps': '👆 הקשות רצופות',
+    'photo': '📸 צילום תמונה',
+  };
+
+  static const _soundNames = {
+    'alarm': 'צלצול שעון מעורר',
+    'ringtone': 'צלצול טלפון ראשי',
+    'notification': 'צליל התראה קצר',
   };
 
   @override
@@ -167,8 +174,9 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
           _ringing &&
           _inMissionStage &&
           _currentTask == 'shake') {
+        _triggerBounce();
         setState(() => _shakesDone++);
-        if (_shakesDone >= _shakeTarget) {
+        if (_shakesDone >= _activeShakeTarget) {
           await _advanceStage();
         }
       }
@@ -187,6 +195,36 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
           ? _stageQueue[_stageIdx]
           : '';
 
+  void _triggerBounce() {
+    setState(() => _pulseScale = 1.24);
+    Future<void>.delayed(const Duration(milliseconds: 110), () {
+      if (mounted) setState(() => _pulseScale = 1.0);
+    });
+  }
+  Map<String, dynamic> _normalizeAlarm(Map<String, dynamic> raw, int idx) {
+    final mList = (raw['missions'] is List)
+        ? (raw['missions'] as List).map((e) => e.toString()).toList()
+        : <String>['barcode'];
+    return {
+      'id': (raw['id'] ?? 'a${idx + 1}').toString(),
+      'reqCode': (raw['reqCode'] is num)
+          ? (raw['reqCode'] as num).toInt()
+          : 4401 + idx * 7,
+      'label': (raw['label'] ?? 'קימה לתפילה').toString(),
+      'hour': (raw['hour'] is num) ? (raw['hour'] as num).toInt() : 7,
+      'minute': (raw['minute'] is num) ? (raw['minute'] as num).toInt() : 0,
+      'enabled': raw['enabled'] == true,
+      'sound': (raw['sound'] ?? 'alarm').toString(),
+      'missions': mList.isEmpty ? <String>['barcode'] : mList,
+      'shakeTarget':
+          (raw['shakeTarget'] is num) ? (raw['shakeTarget'] as num).toInt() : 12,
+      'mathTarget':
+          (raw['mathTarget'] is num) ? (raw['mathTarget'] as num).toInt() : 2,
+      'tapsTarget':
+          (raw['tapsTarget'] is num) ? (raw['tapsTarget'] as num).toInt() : 20,
+    };
+  }
+
   Future<void> _boot() async {
     await kAlarm.invokeMethod('requestPerms');
     final p = await SharedPreferences.getInstance();
@@ -195,20 +233,16 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     final parsedAlarms = <Map<String, dynamic>>[];
     if (rawAlarms != null && rawAlarms.isNotEmpty) {
       try {
-        for (final item in jsonDecode(rawAlarms) as List) {
-          parsedAlarms.add(Map<String, dynamic>.from(item as Map));
+        final list = jsonDecode(rawAlarms) as List;
+        for (var i = 0; i < list.length; i++) {
+          parsedAlarms.add(
+            _normalizeAlarm(Map<String, dynamic>.from(list[i] as Map), i),
+          );
         }
       } catch (_) {}
     }
     if (parsedAlarms.isEmpty) {
-      parsedAlarms.add({
-        'id': 'a1',
-        'reqCode': 4401,
-        'label': 'קימה לתפילה',
-        'hour': 7,
-        'minute': 0,
-        'enabled': false,
-      });
+      parsedAlarms.add(_normalizeAlarm({}, 0));
     }
 
     final parsedCodes = <Map<String, String>>[];
@@ -223,22 +257,11 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
           });
         }
       } catch (_) {}
-    } else {
-      for (final old in p.getStringList('ba_codes') ?? <String>[]) {
-        if (old.trim().isNotEmpty) {
-          parsedCodes.add({'code': old.trim(), 'hint': ''});
-        }
-      }
     }
 
-    final savedMissions = p.getStringList('sa_missions') ?? ['barcode'];
     setState(() {
       _alarms = parsedAlarms;
       _barcodeEntries = parsedCodes;
-      _missions = savedMissions.isEmpty ? {'barcode'} : savedMissions.toSet();
-      _shakeTarget = p.getInt('sa_shake_target') ?? 12;
-      _mathTarget = p.getInt('sa_math_target') ?? 2;
-      _tapsTarget = p.getInt('sa_taps_target') ?? 20;
       _greetingText = p.getString('sa_greeting') ?? 'בוקר טוב';
     });
 
@@ -250,6 +273,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
       );
     }
   }
+
   Future<void> _persistAlarms() async {
     final p = await SharedPreferences.getInstance();
     await p.setString('sa_alarms_json', jsonEncode(_alarms));
@@ -264,22 +288,28 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     );
   }
 
-  Future<void> _persistSettings() async {
-    final p = await SharedPreferences.getInstance();
-    await p.setStringList('sa_missions', _missions.toList());
-    await p.setInt('sa_shake_target', _shakeTarget);
-    await p.setInt('sa_math_target', _mathTarget);
-    await p.setInt('sa_taps_target', _tapsTarget);
-    await p.setString('sa_greeting', _greetingText);
+  Future<void> _scheduleIfEnabled(Map<String, dynamic> a) async {
+    if (a['enabled'] == true) {
+      await kAlarm.invokeMethod('scheduleAlarm', {
+        'reqCode': a['reqCode'],
+        'alarmId': a['id'],
+        'label': a['label'],
+        'hour': a['hour'],
+        'minute': a['minute'],
+        'sound': a['sound'] ?? 'alarm',
+      });
+    } else {
+      await kAlarm.invokeMethod('cancelAlarm', {'reqCode': a['reqCode']});
+    }
   }
 
   String _encouragement(int done, int total) {
     final left = max(0, total - done);
-    if (done == 0) return 'יוצאים לדרך — מתחילים את השלב';
-    if (left == 0) return 'מעולה, השלב הושלם';
-    if (left == 1) return 'עוד צעד אחד אחרון וסיימת את השלב';
-    if (done * 2 >= total) return 'עברת את החצי, נשארו עוד $left';
-    return 'קצב מעולה, נותרו עוד $left להשלמת השלב';
+    if (done == 0) return 'מתחילים — בצעו את הפעולה המוצגת למעלה';
+    if (left == 0) return 'השלב הושלם בהצלחה';
+    if (left == 1) return 'נשאר עוד 1 אחרון וסיימתם את השלב';
+    if (done * 2 >= total) return 'עברתם את החצי — נשארו עוד $left';
+    return 'התקדמות מעולה — נשארו עוד $left';
   }
 
   void _nextMathQuestion() {
@@ -289,15 +319,28 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
   }
 
   void _enterRingingUi({required String alarmId, required String label}) {
-    final tasks = _missions.isEmpty ? ['taps'] : _missions.toList();
+    Map<String, dynamic>? matched;
+    for (final a in _alarms) {
+      if (a['id'].toString() == alarmId) {
+        matched = a;
+        break;
+      }
+    }
+    matched ??= _alarms.isNotEmpty ? _alarms.first : null;
+    final tasks = (matched?['missions'] is List)
+        ? (matched!['missions'] as List).map((e) => e.toString()).toList()
+        : <String>['taps'];
     _nextMathQuestion();
     setState(() {
       _ringing = true;
       _inMissionStage = false;
       _ringingAlarmId = alarmId;
       _ringingLabel = label.trim().isEmpty ? 'שעון מעורר' : label.trim();
-      _stageQueue = tasks;
+      _stageQueue = tasks.isEmpty ? ['taps'] : tasks;
       _stageIdx = 0;
+      _activeShakeTarget = (matched?['shakeTarget'] as int?) ?? 12;
+      _activeMathTarget = (matched?['mathTarget'] as int?) ?? 2;
+      _activeTapsTarget = (matched?['tapsTarget'] as int?) ?? 20;
       _shakesDone = 0;
       _mathDone = 0;
       _tapsDone = 0;
@@ -317,14 +360,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     }
     await kAlarm.invokeMethod('stopRing');
     for (final a in _alarms) {
-      if (a['id'] == _ringingAlarmId && a['enabled'] == true) {
-        await kAlarm.invokeMethod('scheduleAlarm', {
-          'reqCode': a['reqCode'],
-          'alarmId': a['id'],
-          'label': a['label'],
-          'hour': a['hour'],
-          'minute': a['minute'],
-        });
+      if (a['id'] == _ringingAlarmId) {
+        await _scheduleIfEnabled(a);
       }
     }
     if (mounted) {
@@ -336,13 +373,32 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     }
   }
 
+  void _handleBackStep() {
+    if (_ringing) {
+      if (_inMissionStage) {
+        if (_stageIdx > 0) {
+          setState(() => _stageIdx--);
+        } else {
+          setState(() => _inMissionStage = false);
+        }
+      }
+      return;
+    }
+    if (_editingAlarmIdx != null) {
+      setState(() => _editingAlarmIdx = null);
+      return;
+    }
+    if (_tab != 0) {
+      setState(() => _tab = 0);
+    }
+  }
   String _combinedBarcodeHint() {
     final hints = _barcodeEntries
         .map((e) => (e['hint'] ?? '').trim())
         .where((h) => h.isNotEmpty)
         .toList();
     return hints.isEmpty
-        ? 'סרקו אחד הברקודים השמורים בתוך המסגרת'
+        ? 'כוונו את המצלמה לברקוד השמור בתוך המסגרת'
         : hints.join(' • ');
   }
 
@@ -362,127 +418,41 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     }
   }
 
-  Future<void> _editAlarmDialog({Map<String, dynamic>? existing}) async {
-    int h = (existing?['hour'] as int?) ?? 7;
-    int m = (existing?['minute'] as int?) ?? 0;
-    final nameCtrl = TextEditingController(
-      text: (existing?['label'] ?? 'שעון בוקר').toString(),
-    );
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => Directionality(
-          textDirection: TextDirection.rtl,
-          child: AlertDialog(
-            backgroundColor: const Color(0xFF0D1424),
-            title: Text(existing == null ? 'הוספת שעון מעורר' : 'עריכת שעון מעורר'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'שם השעון (יוצג בזמן הקימה)',
-                    filled: true,
-                    fillColor: Color(0xFF060A14),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  '${fmtTwo(h)}:${fmtTwo(m)}',
-                  style: const TextStyle(fontSize: 38, fontWeight: FontWeight.w900),
-                ),
-                const SizedBox(height: 8),
-                _chipBtn(
-                  'בחר שעה בחוגה',
-                  Icons.access_time_rounded,
-                  () async {
-                    final picked = await showTimePicker(
-                      context: ctx,
-                      initialTime: TimeOfDay(hour: h, minute: m),
-                    );
-                    if (picked != null) {
-                      setDlg(() {
-                        h = picked.hour;
-                        m = picked.minute;
-                      });
-                    }
-                  },
-                  active: true,
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    _chipBtn('שעה+', Icons.add, () => setDlg(() => h = (h + 1) % 24)),
-                    _chipBtn('שעה-', Icons.remove, () => setDlg(() => h = (h + 23) % 24)),
-                    _chipBtn('5דק+', Icons.add, () => setDlg(() => m = (m + 5) % 60)),
-                    _chipBtn('1דק+', Icons.add, () => setDlg(() => m = (m + 1) % 60)),
-                  ],
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('ביטול'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('שמור'),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-    final label =
-        nameCtrl.text.trim().isEmpty ? 'שעון מעורר' : nameCtrl.text.trim();
-    nameCtrl.dispose();
-    if (saved != true) return;
-
-    if (existing == null) {
-      final id = DateTime.now().millisecondsSinceEpoch.toString();
-      final reqCode = 4400 + (_alarms.length + 1) * 7;
-      _alarms.add({
-        'id': id,
-        'reqCode': reqCode,
-        'label': label,
-        'hour': h,
-        'minute': m,
-        'enabled': true,
-      });
-      await kAlarm.invokeMethod('scheduleAlarm', {
-        'reqCode': reqCode,
-        'alarmId': id,
-        'label': label,
-        'hour': h,
-        'minute': m,
-      });
-    } else {
-      existing['label'] = label;
-      existing['hour'] = h;
-      existing['minute'] = m;
-      if (existing['enabled'] == true) {
-        await kAlarm.invokeMethod('scheduleAlarm', {
-          'reqCode': existing['reqCode'],
-          'alarmId': existing['id'],
-          'label': label,
-          'hour': h,
-          'minute': m,
-        });
-      }
-    }
+  Future<void> _createNewAlarm() async {
+    final id = DateTime.now().millisecondsSinceEpoch.toString();
+    final reqCode = 4400 + (_alarms.length + 1) * 7;
+    final item = _normalizeAlarm({
+      'id': id,
+      'reqCode': reqCode,
+      'label': 'שעון ${_alarms.length + 1}',
+      'hour': 7,
+      'minute': 0,
+      'enabled': true,
+      'sound': 'alarm',
+      'missions': ['barcode'],
+      'shakeTarget': 12,
+      'mathTarget': 2,
+      'tapsTarget': 20,
+    }, _alarms.length);
+    _alarms.add(item);
+    await _scheduleIfEnabled(item);
     await _persistAlarms();
-    setState(() {});
+    setState(() => _editingAlarmIdx = _alarms.length - 1);
+  }
+
+  String _soundDisplay(String key) {
+    if (_soundNames.containsKey(key)) return _soundNames[key]!;
+    if (key.startsWith('content://') || key.startsWith('file://')) {
+      return 'קובץ שמע אישי מהמכשיר';
+    }
+    return 'צלצול שעון מעורר';
   }
 
   Future<void> _editBarcodeDialog({int? index, String? initialCode}) async {
-    final existing = (index != null && index >= 0 && index < _barcodeEntries.length)
-        ? _barcodeEntries[index]
-        : null;
+    final existing =
+        (index != null && index >= 0 && index < _barcodeEntries.length)
+            ? _barcodeEntries[index]
+            : null;
     final codeCtrl = TextEditingController(
       text: initialCode ?? existing?['code'] ?? '',
     );
@@ -495,7 +465,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
         textDirection: TextDirection.rtl,
         child: AlertDialog(
           backgroundColor: const Color(0xFF0D1424),
-          title: Text(existing == null ? 'הוספת ברקוד והוראת מיקום' : 'עריכת ברקוד והוראה'),
+          title:
+              Text(existing == null ? 'הוספת ברקוד והסבר' : 'עריכת ברקוד והסבר'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -511,8 +482,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
               TextField(
                 controller: hintCtrl,
                 decoration: const InputDecoration(
-                  labelText: 'הוראה מה לסרוק ואיפה נמצא',
-                  hintText: 'למשל: בארון העליון במטבח',
+                  labelText: 'הסבר ברור מה לסרוק ואיפה הוא נמצא',
+                  hintText: 'לדוגמה: במטבח על המדף העליון',
                   filled: true,
                   fillColor: Color(0xFF060A14),
                 ),
@@ -544,7 +515,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
       _barcodeEntries.add({'code': code, 'hint': hint});
     }
     await _persistBarcodes();
-    setState(() => _statusMsg = 'הברקוד וההוראה נשמרו');
+    setState(() => _statusMsg = 'הברקוד וההסבר נשמרו');
   }
 
   Future<void> _editGreetingDialog() async {
@@ -580,10 +551,12 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     final val = ctrl.text.trim();
     ctrl.dispose();
     if (ok == true && val.isNotEmpty) {
+      final p = await SharedPreferences.getInstance();
+      await p.setString('sa_greeting', val);
       setState(() => _greetingText = val);
-      await _persistSettings();
     }
   }
+
   void _openPhoneKolSheet() {
     showModalBottomSheet<void>(
       context: context,
@@ -633,13 +606,15 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                     _chipBtn(
                       'כניסה לאתר פוֹן קוֹל',
                       Icons.public_rounded,
-                      () => kAlarm.invokeMethod('openExternal', {'url': kPhoneKolUrl}),
+                      () => kAlarm
+                          .invokeMethod('openExternal', {'url': kPhoneKolUrl}),
                       active: true,
                     ),
                     _chipBtn(
                       'חיוג לקו: 077-301-6512',
                       Icons.call_rounded,
-                      () => kAlarm.invokeMethod('openExternal', {'url': 'tel:0773016512'}),
+                      () => kAlarm.invokeMethod(
+                          'openExternal', {'url': 'tel:0773016512'}),
                       active: true,
                     ),
                   ],
@@ -679,7 +654,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
             const SizedBox(width: 5),
             Text(
               label,
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: c),
+              style:
+                  TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: c),
             ),
           ],
         ),
@@ -687,6 +663,25 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     );
   }
 
+  Widget _smallBackArrow() {
+    return _GlowFocus(
+      radius: 12,
+      onActivate: _handleBackStep,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xFF111827),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0x3338BDF8)),
+        ),
+        child: const Icon(
+          Icons.arrow_forward_rounded,
+          size: 18,
+          color: Color(0xFF38BDF8),
+        ),
+      ),
+    );
+  }
   Widget _buildWakeWelcomeScreen() {
     final now = TimeOfDay.now();
     final stageList = _stageQueue
@@ -694,99 +689,82 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
         .entries
         .map((e) => '${e.key + 1}. ${_missionLabels[e.value] ?? e.value}')
         .join('\n');
-    return PopScope(
-      canPop: false,
-      child: Scaffold(
-        body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0xFF081426), Color(0xFF04070D)],
-            ),
+    return ListView(
+      padding: const EdgeInsets.all(20),
+      children: [
+        const SizedBox(height: 16),
+        Text(
+          '⏰ $_greetingText',
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 28,
+            fontWeight: FontWeight.w900,
+            color: Color(0xFF38BDF8),
           ),
-          child: SafeArea(
-            child: ListView(
-              padding: const EdgeInsets.all(20),
-              children: [
-                const SizedBox(height: 18),
-                Text(
-                  _greetingText,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 28,
-                    fontWeight: FontWeight.w900,
-                    color: Color(0xFF38BDF8),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '${fmtTwo(now.hour)}:${fmtTwo(now.minute)}',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 52, fontWeight: FontWeight.w900),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  _ringingLabel,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 16),
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: const Color(0xCC0D1424),
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: const Color(0x3338BDF8)),
-                  ),
-                  child: Text(
-                    'שלבים לכיבוי השעון (${_stageQueue.length}):\n$stageList',
-                    style: const TextStyle(fontSize: 13.5, height: 1.6),
-                  ),
-                ),
-                const SizedBox(height: 22),
-                _GlowFocus(
-                  radius: 18,
-                  onActivate: () => setState(() => _inMissionStage = true),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 15),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(18),
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF38BDF8), Color(0xFF818CF8)],
-                      ),
-                    ),
-                    child: const Text(
-                      'כיבוי — מעבר למשימה הראשונה',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w900,
-                        color: Color(0xFF04070D),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          '${fmtTwo(now.hour)}:${fmtTwo(now.minute)}',
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 52, fontWeight: FontWeight.w900),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _ringingLabel,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 16),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xCC0D1424),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0x3338BDF8)),
+          ),
+          child: Text(
+            'כדי לכבות את השעון יש להשלים לפי הסדר:\n$stageList',
+            style: const TextStyle(fontSize: 13.5, height: 1.65),
+          ),
+        ),
+        const SizedBox(height: 22),
+        _GlowFocus(
+          radius: 18,
+          onActivate: () => setState(() => _inMissionStage = true),
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 15),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(18),
+              gradient: const LinearGradient(
+                colors: [Color(0xFF38BDF8), Color(0xFF818CF8)],
+              ),
+            ),
+            child: const Text(
+              'כיבוי — התחל משימה ראשונה',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w900,
+                color: Color(0xFF04070D),
+              ),
             ),
           ),
         ),
-      ),
+      ],
     );
   }
 
   Widget _buildSingleStageScreen() {
     final task = _currentTask;
     final stepTitle = 'שלב ${_stageIdx + 1} מתוך ${_stageQueue.length}';
-    return PopScope(
-      canPop: false,
-      child: Scaffold(
-        backgroundColor: const Color(0xFF060B16),
-        body: SafeArea(
-          child: ListView(
-            padding: const EdgeInsets.all(18),
-            children: [
-              Text(
+    return ListView(
+      padding: const EdgeInsets.all(18),
+      children: [
+        Row(
+          children: [
+            _smallBackArrow(),
+            Expanded(
+              child: Text(
                 stepTitle,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
@@ -795,154 +773,443 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                   color: Color(0xFF38BDF8),
                 ),
               ),
-              const SizedBox(height: 6),
-              Text(
-                _missionLabels[task] ?? task,
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
+            ),
+            const SizedBox(width: 38),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Text(
+          _missionLabels[task] ?? task,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w900),
+        ),
+        const SizedBox(height: 16),
+        if (task == 'barcode') ...[
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0D1424),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0x3338BDF8)),
+            ),
+            child: Text(
+              _combinedBarcodeHint(),
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 14, height: 1.5),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Center(
+            child: _chipBtn(
+              'פתיחת מצלמה לסריקת ברקוד',
+              Icons.qr_code_scanner_rounded,
+              () => _runCameraStage('barcode'),
+              active: true,
+            ),
+          ),
+        ],
+        if (task == 'photo')
+          Center(
+            child: _chipBtn(
+              'פתיחת מצלמה לצילום תמונה',
+              Icons.camera_alt_rounded,
+              () => _runCameraStage('photo'),
+              active: true,
+            ),
+          ),
+        if (task == 'shake') ...[
+          Center(
+            child: AnimatedScale(
+              scale: _pulseScale,
+              duration: const Duration(milliseconds: 110),
+              child: const Text('📳', style: TextStyle(fontSize: 58)),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '$_shakesDone / $_activeShakeTarget',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 40,
+              fontWeight: FontWeight.w900,
+              color: Color(0xFF38BDF8),
+            ),
+          ),
+          const SizedBox(height: 8),
+          LinearProgressIndicator(
+            value: (_shakesDone / max(1, _activeShakeTarget)).clamp(0.0, 1.0),
+            minHeight: 8,
+            borderRadius: BorderRadius.circular(99),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            _encouragement(_shakesDone, _activeShakeTarget),
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 14, color: Color(0xFFCBD5E1)),
+          ),
+        ],
+        if (task == 'taps') ...[
+          Center(
+            child: AnimatedScale(
+              scale: _pulseScale,
+              duration: const Duration(milliseconds: 110),
+              child: const Text('👆', style: TextStyle(fontSize: 58)),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '$_tapsDone / $_activeTapsTarget',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 40,
+              fontWeight: FontWeight.w900,
+              color: Color(0xFF38BDF8),
+            ),
+          ),
+          const SizedBox(height: 8),
+          LinearProgressIndicator(
+            value: (_tapsDone / max(1, _activeTapsTarget)).clamp(0.0, 1.0),
+            minHeight: 8,
+            borderRadius: BorderRadius.circular(99),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            _encouragement(_tapsDone, _activeTapsTarget),
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 14, color: Color(0xFFCBD5E1)),
+          ),
+          const SizedBox(height: 14),
+          Center(
+            child: _chipBtn(
+              'לחץ כאן או על OK',
+              Icons.touch_app_rounded,
+              () async {
+                unawaited(kAlarm.invokeMethod('vibrateShort', {'ms': 40}));
+                _triggerBounce();
+                setState(() => _tapsDone++);
+                if (_tapsDone >= _activeTapsTarget) {
+                  await _advanceStage();
+                }
+              },
+              active: true,
+            ),
+          ),
+        ],
+        if (task == 'math') ...[
+          Text(
+            '🧮  $_mathA + $_mathB = ?',
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w900),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            _encouragement(_mathDone, _activeMathTarget),
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 13.5, color: Color(0xFFCBD5E1)),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _mathCtrl,
+            keyboardType: TextInputType.number,
+            textAlign: TextAlign.center,
+            decoration: const InputDecoration(
+              hintText: 'הקלד את התשובה כאן',
+              filled: true,
+              fillColor: Color(0xFF0D1424),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Center(
+            child: _chipBtn(
+              'אישור תשובה',
+              Icons.check_rounded,
+              () async {
+                if (int.tryParse(_mathCtrl.text.trim()) == _mathA + _mathB) {
+                  unawaited(kAlarm.invokeMethod('vibrateShort', {'ms': 55}));
+                  _mathDone++;
+                  if (_mathDone >= _activeMathTarget) {
+                    await _advanceStage();
+                  } else {
+                    setState(_nextMathQuestion);
+                  }
+                } else {
+                  setState(() => _statusMsg = 'תשובה לא נכונה, נסו שוב');
+                }
+              },
+              active: true,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildAlarmEditorPage(int idx) {
+    final a = _alarms[idx];
+    final h = a['hour'] as int;
+    final m = a['minute'] as int;
+    final missions = (a['missions'] as List).map((e) => e.toString()).toList();
+    final sound = (a['sound'] ?? 'alarm').toString();
+
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        Row(
+          children: [
+            _smallBackArrow(),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text(
+                'הגדרות שעון מעורר',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
               ),
-              const SizedBox(height: 16),
-              if (task == 'barcode') ...[
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0D1424),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: const Color(0x3338BDF8)),
-                  ),
-                  child: Text(
-                    _combinedBarcodeHint(),
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 14, height: 1.5),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Center(
-                  child: _chipBtn(
-                    'פתיחת מצלמה לסריקת ברקוד',
-                    Icons.qr_code_scanner_rounded,
-                    () => _runCameraStage('barcode'),
-                    active: true,
-                  ),
-                ),
-              ],
-              if (task == 'photo')
-                Center(
-                  child: _chipBtn(
-                    'פתיחת מצלמה לצילום תמונה',
-                    Icons.camera_alt_rounded,
-                    () => _runCameraStage('photo'),
-                    active: true,
-                  ),
-                ),
-              if (task == 'shake') ...[
-                Text(
-                  '$_shakesDone / $_shakeTarget',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 40,
-                    fontWeight: FontWeight.w900,
-                    color: Color(0xFF38BDF8),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                LinearProgressIndicator(
-                  value: (_shakesDone / max(1, _shakeTarget)).clamp(0.0, 1.0),
-                  minHeight: 7,
-                  borderRadius: BorderRadius.circular(99),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  _encouragement(_shakesDone, _shakeTarget),
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 14, color: Color(0xFFCBD5E1)),
-                ),
-              ],
-              if (task == 'taps') ...[
-                Text(
-                  '$_tapsDone / $_tapsTarget',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 40,
-                    fontWeight: FontWeight.w900,
-                    color: Color(0xFF38BDF8),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                LinearProgressIndicator(
-                  value: (_tapsDone / max(1, _tapsTarget)).clamp(0.0, 1.0),
-                  minHeight: 7,
-                  borderRadius: BorderRadius.circular(99),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  _encouragement(_tapsDone, _tapsTarget),
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 14, color: Color(0xFFCBD5E1)),
-                ),
-                const SizedBox(height: 14),
-                Center(
-                  child: _chipBtn(
-                    'לחיצה / OK',
-                    Icons.touch_app_rounded,
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0D1424),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0x3338BDF8)),
+          ),
+          child: Column(
+            children: [
+              Text(
+                '${fmtTwo(h)}:${fmtTwo(m)}',
+                style:
+                    const TextStyle(fontSize: 42, fontWeight: FontWeight.w900),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                alignment: WrapAlignment.center,
+                children: [
+                  _chipBtn(
+                    'בחירה בחוגה',
+                    Icons.access_time_rounded,
                     () async {
-                      setState(() => _tapsDone++);
-                      if (_tapsDone >= _tapsTarget) {
-                        await _advanceStage();
+                      final picked = await showTimePicker(
+                        context: context,
+                        initialTime: TimeOfDay(hour: h, minute: m),
+                      );
+                      if (picked != null) {
+                        a['hour'] = picked.hour;
+                        a['minute'] = picked.minute;
+                        await _scheduleIfEnabled(a);
+                        await _persistAlarms();
+                        setState(() {});
                       }
                     },
                     active: true,
                   ),
+                  _chipBtn('שעה+', Icons.add, () async {
+                    a['hour'] = (h + 1) % 24;
+                    await _scheduleIfEnabled(a);
+                    await _persistAlarms();
+                    setState(() {});
+                  }),
+                  _chipBtn('שעה-', Icons.remove, () async {
+                    a['hour'] = (h + 23) % 24;
+                    await _scheduleIfEnabled(a);
+                    await _persistAlarms();
+                    setState(() {});
+                  }),
+                  _chipBtn('5 דק+', Icons.add, () async {
+                    a['minute'] = (m + 5) % 60;
+                    await _scheduleIfEnabled(a);
+                    await _persistAlarms();
+                    setState(() {});
+                  }),
+                  _chipBtn('1 דק+', Icons.add, () async {
+                    a['minute'] = (m + 1) % 60;
+                    await _scheduleIfEnabled(a);
+                    await _persistAlarms();
+                    setState(() {});
+                  }),
+                ],
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                key: ValueKey('label_${a['id']}'),
+                initialValue: a['label'].toString(),
+                decoration: const InputDecoration(
+                  labelText: 'שם השעון (יוצג על המסך בזמן הצלצול)',
+                  filled: true,
+                  fillColor: Color(0xFF060A14),
                 ),
-              ],
-              if (task == 'math') ...[
-                Text(
-                  '$_mathA + $_mathB = ?',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w900),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  _encouragement(_mathDone, _mathTarget),
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 13.5, color: Color(0xFFCBD5E1)),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _mathCtrl,
-                  keyboardType: TextInputType.number,
-                  textAlign: TextAlign.center,
-                  decoration: const InputDecoration(
-                    hintText: 'הקלד תשובה',
-                    filled: true,
-                    fillColor: Color(0xFF0D1424),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Center(
-                  child: _chipBtn(
-                    'אישור תשובה',
-                    Icons.check_rounded,
+                onChanged: (val) async {
+                  a['label'] = val.trim().isEmpty ? 'שעון מעורר' : val.trim();
+                  await _persistAlarms();
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0D1424),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0x26FFFFFF)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'צליל הצלצול: ${_soundDisplay(sound)}',
+                style: const TextStyle(
+                    fontSize: 13.5, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  ..._soundNames.entries.map((e) => _chipBtn(
+                        e.value,
+                        Icons.music_note_rounded,
+                        () async {
+                          a['sound'] = e.key;
+                          await _scheduleIfEnabled(a);
+                          await _persistAlarms();
+                          setState(() {});
+                          unawaited(kAlarm
+                              .invokeMethod('previewSound', {'sound': e.key}));
+                        },
+                        active: sound == e.key,
+                      )),
+                  _chipBtn(
+                    'בחירת קובץ שמע מהמכשיר',
+                    Icons.folder_open_rounded,
                     () async {
-                      if (int.tryParse(_mathCtrl.text.trim()) == _mathA + _mathB) {
-                        _mathDone++;
-                        if (_mathDone >= _mathTarget) {
-                          await _advanceStage();
-                        } else {
-                          setState(_nextMathQuestion);
-                        }
-                      } else {
-                        setState(() => _statusMsg = 'תשובה לא נכונה, נסו שוב');
+                      final pickedUri =
+                          await kAlarm.invokeMethod<String>('pickAudioFile') ??
+                              '';
+                      if (pickedUri.isNotEmpty) {
+                        a['sound'] = pickedUri;
+                        await _scheduleIfEnabled(a);
+                        await _persistAlarms();
+                        setState(() {});
+                        unawaited(kAlarm.invokeMethod(
+                            'previewSound', {'sound': pickedUri}));
                       }
                     },
-                    active: true,
+                    active: sound.startsWith('content://') ||
+                        sound.startsWith('file://'),
                   ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFF0D1424),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0x26FFFFFF)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'אילו משימות יכבו את השעון הזה? (אפשר לסמן כמה יחד):',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: _missionLabels.entries.map((e) {
+                  final active = missions.contains(e.key);
+                  return _chipBtn(
+                    e.value,
+                    active
+                        ? Icons.check_circle_rounded
+                        : Icons.circle_outlined,
+                    () async {
+                      if (active && missions.length > 1) {
+                        missions.remove(e.key);
+                      } else if (!active) {
+                        missions.add(e.key);
+                      }
+                      a['missions'] = missions;
+                      await _persistAlarms();
+                      setState(() {});
+                    },
+                    active: active,
+                  );
+                }).toList(),
+              ),
+              if (missions.contains('shake')) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    Text('מספר ניעורים נדרש: ${a['shakeTarget']}',
+                        style: const TextStyle(fontSize: 12.5)),
+                    _chipBtn('-2', Icons.remove, () async {
+                      a['shakeTarget'] = max(2, (a['shakeTarget'] as int) - 2);
+                      await _persistAlarms();
+                      setState(() {});
+                    }),
+                    _chipBtn('+2', Icons.add, () async {
+                      a['shakeTarget'] = min(80, (a['shakeTarget'] as int) + 2);
+                      await _persistAlarms();
+                      setState(() {});
+                    }),
+                  ],
+                ),
+              ],
+              if (missions.contains('math')) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    Text('מספר תרגילי חשבון: ${a['mathTarget']}',
+                        style: const TextStyle(fontSize: 12.5)),
+                    _chipBtn('-1', Icons.remove, () async {
+                      a['mathTarget'] = max(1, (a['mathTarget'] as int) - 1);
+                      await _persistAlarms();
+                      setState(() {});
+                    }),
+                    _chipBtn('+1', Icons.add, () async {
+                      a['mathTarget'] = min(10, (a['mathTarget'] as int) + 1);
+                      await _persistAlarms();
+                      setState(() {});
+                    }),
+                  ],
+                ),
+              ],
+              if (missions.contains('taps')) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    Text('מספר הקשות נדרש: ${a['tapsTarget']}',
+                        style: const TextStyle(fontSize: 12.5)),
+                    _chipBtn('-5', Icons.remove, () async {
+                      a['tapsTarget'] = max(5, (a['tapsTarget'] as int) - 5);
+                      await _persistAlarms();
+                      setState(() {});
+                    }),
+                    _chipBtn('+5', Icons.add, () async {
+                      a['tapsTarget'] = min(120, (a['tapsTarget'] as int) + 5);
+                      await _persistAlarms();
+                      setState(() {});
+                    }),
+                  ],
                 ),
               ],
             ],
           ),
         ),
-      ),
+      ],
     );
   }
 
@@ -958,17 +1225,18 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                 style: TextStyle(fontSize: 21, fontWeight: FontWeight.w900),
               ),
             ),
-            _chipBtn(
-              'שעון חדש',
-              Icons.alarm_add_rounded,
-              () => _editAlarmDialog(),
-              active: true,
-            ),
+            _chipBtn('שעון חדש', Icons.alarm_add_rounded, _createNewAlarm,
+                active: true),
           ],
         ),
         const SizedBox(height: 10),
-        ..._alarms.map((a) {
+        ..._alarms.asMap().entries.map((entry) {
+          final idx = entry.key;
+          final a = entry.value;
           final enabled = a['enabled'] == true;
+          final mList = (a['missions'] as List)
+              .map((e) => _missionLabels[e.toString()] ?? e.toString())
+              .join(' + ');
           return Container(
             margin: const EdgeInsets.only(bottom: 10),
             padding: const EdgeInsets.all(14),
@@ -980,7 +1248,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
               ),
               borderRadius: BorderRadius.circular(18),
               border: Border.all(
-                color: enabled ? const Color(0x8838BDF8) : const Color(0x1EFFFFFF),
+                color:
+                    enabled ? const Color(0x8838BDF8) : const Color(0x1EFFFFFF),
               ),
             ),
             child: Column(
@@ -991,25 +1260,15 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                     Expanded(
                       child: Text(
                         '${fmtTwo(a['hour'] as int)}:${fmtTwo(a['minute'] as int)}',
-                        style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w900),
+                        style: const TextStyle(
+                            fontSize: 32, fontWeight: FontWeight.w900),
                       ),
                     ),
                     Switch(
                       value: enabled,
                       onChanged: (_) async {
-                        final next = !enabled;
-                        a['enabled'] = next;
-                        if (next) {
-                          await kAlarm.invokeMethod('scheduleAlarm', {
-                            'reqCode': a['reqCode'],
-                            'alarmId': a['id'],
-                            'label': a['label'],
-                            'hour': a['hour'],
-                            'minute': a['minute'],
-                          });
-                        } else {
-                          await kAlarm.invokeMethod('cancelAlarm', {'reqCode': a['reqCode']});
-                        }
+                        a['enabled'] = !enabled;
+                        await _scheduleIfEnabled(a);
                         await _persistAlarms();
                         setState(() {});
                       },
@@ -1017,9 +1276,9 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                   ],
                 ),
                 Text(
-                  (a['label'] ?? 'שעון מעורר').toString(),
+                  '${a['label']} • $mList',
                   style: const TextStyle(
-                    fontSize: 14,
+                    fontSize: 12.8,
                     fontWeight: FontWeight.w700,
                     color: Color(0xFF38BDF8),
                   ),
@@ -1029,7 +1288,12 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                   spacing: 6,
                   runSpacing: 6,
                   children: [
-                    _chipBtn('עריכה', Icons.edit_rounded, () => _editAlarmDialog(existing: a)),
+                    _chipBtn(
+                      'עריכת שעון ומשימות',
+                      Icons.edit_rounded,
+                      () => setState(() => _editingAlarmIdx = idx),
+                      active: true,
+                    ),
                     _chipBtn(
                       'בדיקה',
                       Icons.notifications_active_rounded,
@@ -1037,6 +1301,7 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                         await kAlarm.invokeMethod('startRing', {
                           'alarmId': a['id'],
                           'label': a['label'],
+                          'sound': a['sound'] ?? 'alarm',
                         });
                         _enterRingingUi(
                           alarmId: a['id'].toString(),
@@ -1048,8 +1313,9 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                       'מחק',
                       Icons.delete_outline_rounded,
                       () async {
-                        await kAlarm.invokeMethod('cancelAlarm', {'reqCode': a['reqCode']});
-                        _alarms.removeWhere((x) => x['id'] == a['id']);
+                        await kAlarm.invokeMethod(
+                            'cancelAlarm', {'reqCode': a['reqCode']});
+                        _alarms.removeAt(idx);
                         await _persistAlarms();
                         setState(() {});
                       },
@@ -1064,10 +1330,23 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
     );
   }
 
-  Widget _buildMissionsAndBarcodesTab() {
+  Widget _buildBarcodesTab() {
     return ListView(
       padding: const EdgeInsets.all(14),
       children: [
+        Row(
+          children: [
+            _smallBackArrow(),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text(
+                'ברקודים והודעת בוקר',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
         Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
@@ -1080,102 +1359,12 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
               Expanded(
                 child: Text(
                   'כותרת מסך הקימה: $_greetingText',
-                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                  style: const TextStyle(
+                      fontSize: 13.5, fontWeight: FontWeight.w800),
                 ),
               ),
-              _chipBtn('עריכה', Icons.edit_rounded, _editGreetingDialog, active: true),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: const Color(0xFF0D1321),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: const Color(0x26FFFFFF)),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'שלבי משימות לכיבוי (כל שלב נפתח בדף נפרד):',
-                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: _missionLabels.entries.map((e) {
-                  final active = _missions.contains(e.key);
-                  return _chipBtn(
-                    e.value,
-                    active ? Icons.check_circle_rounded : Icons.circle_outlined,
-                    () async {
-                      setState(() {
-                        if (active && _missions.length > 1) {
-                          _missions.remove(e.key);
-                        } else {
-                          _missions.add(e.key);
-                        }
-                      });
-                      await _persistSettings();
-                    },
-                    active: active,
-                  );
-                }).toList(),
-              ),
-              if (_missions.contains('shake')) ...[
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  children: [
-                    Text('כמות ניעורים: $_shakeTarget', style: const TextStyle(fontSize: 12.5)),
-                    _chipBtn('-2', Icons.remove, () async {
-                      setState(() => _shakeTarget = max(2, _shakeTarget - 2));
-                      await _persistSettings();
-                    }),
-                    _chipBtn('+2', Icons.add, () async {
-                      setState(() => _shakeTarget = min(80, _shakeTarget + 2));
-                      await _persistSettings();
-                    }),
-                  ],
-                ),
-              ],
-              if (_missions.contains('math')) ...[
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  children: [
-                    Text('כמות תרגילי חשבון: $_mathTarget', style: const TextStyle(fontSize: 12.5)),
-                    _chipBtn('-1', Icons.remove, () async {
-                      setState(() => _mathTarget = max(1, _mathTarget - 1));
-                      await _persistSettings();
-                    }),
-                    _chipBtn('+1', Icons.add, () async {
-                      setState(() => _mathTarget = min(10, _mathTarget + 1));
-                      await _persistSettings();
-                    }),
-                  ],
-                ),
-              ],
-              if (_missions.contains('taps')) ...[
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  children: [
-                    Text('כמות הקשות: $_tapsTarget', style: const TextStyle(fontSize: 12.5)),
-                    _chipBtn('-5', Icons.remove, () async {
-                      setState(() => _tapsTarget = max(5, _tapsTarget - 5));
-                      await _persistSettings();
-                    }),
-                    _chipBtn('+5', Icons.add, () async {
-                      setState(() => _tapsTarget = min(120, _tapsTarget + 5));
-                      await _persistSettings();
-                    }),
-                  ],
-                ),
-              ],
+              _chipBtn('עריכה', Icons.edit_rounded, _editGreetingDialog,
+                  active: true),
             ],
           ),
         ),
@@ -1191,8 +1380,9 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'ברקודים והוראות מיקום (${_barcodeEntries.length}):',
-                style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                'ברקודים שמורים והסבר איפה לסרוק (${_barcodeEntries.length}):',
+                style: const TextStyle(
+                    fontSize: 13.5, fontWeight: FontWeight.w800),
               ),
               const SizedBox(height: 8),
               Wrap(
@@ -1203,7 +1393,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                     'סרוק ברקוד חדש',
                     Icons.qr_code_scanner_rounded,
                     () async {
-                      final code = await kAlarm.invokeMethod<String>('scanBarcode', {
+                      final code = await kAlarm
+                              .invokeMethod<String>('scanBarcode', {
                             'allowed': <String>[],
                             'photoMode': false,
                             'hintText': 'מקמו את הברקוד בתוך המסגרת לשמירה',
@@ -1215,11 +1406,8 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                     },
                     active: true,
                   ),
-                  _chipBtn(
-                    'הוספה ידנית',
-                    Icons.add_rounded,
-                    () => _editBarcodeDialog(),
-                  ),
+                  _chipBtn('הוספה ידנית', Icons.add_rounded,
+                      () => _editBarcodeDialog()),
                 ],
               ),
               const SizedBox(height: 8),
@@ -1240,13 +1428,15 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
                     children: [
                       Text(
                         hint.isEmpty ? code : '$hint ($code)',
-                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                        style: const TextStyle(
+                            fontSize: 13, fontWeight: FontWeight.w700),
                       ),
                       const SizedBox(height: 6),
                       Wrap(
                         spacing: 6,
                         children: [
-                          _chipBtn('עריכה', Icons.edit_rounded, () => _editBarcodeDialog(index: i)),
+                          _chipBtn('עריכה', Icons.edit_rounded,
+                              () => _editBarcodeDialog(index: i)),
                           _chipBtn(
                             'מחק',
                             Icons.delete_outline_rounded,
@@ -1279,47 +1469,67 @@ class _AlarmHomePageState extends State<AlarmHomePage> {
 
   @override
   Widget build(BuildContext context) {
+    Widget bodyWidget;
     if (_ringing) {
-      return _inMissionStage ? _buildSingleStageScreen() : _buildWakeWelcomeScreen();
+      bodyWidget =
+          _inMissionStage ? _buildSingleStageScreen() : _buildWakeWelcomeScreen();
+    } else if (_editingAlarmIdx != null &&
+        _editingAlarmIdx! >= 0 &&
+        _editingAlarmIdx! < _alarms.length) {
+      bodyWidget = _buildAlarmEditorPage(_editingAlarmIdx!);
+    } else {
+      bodyWidget = _tab == 0 ? _buildAlarmsTab() : _buildBarcodesTab();
     }
 
-    return Scaffold(
-      body: SafeArea(
-        child: _tab == 0 ? _buildAlarmsTab() : _buildMissionsAndBarcodesTab(),
-      ),
-      bottomNavigationBar: SafeArea(
-        top: false,
-        child: Container(
-          margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-          padding: const EdgeInsets.all(5),
-          decoration: BoxDecoration(
-            color: const Color(0xE00B111E),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: const Color(0x28FFFFFF)),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              _chipBtn(
-                'שעונים',
-                Icons.alarm_rounded,
-                () => setState(() => _tab = 0),
-                active: _tab == 0,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _handleBackStep();
+      },
+      child: Scaffold(
+        body: SafeArea(child: bodyWidget),
+        bottomNavigationBar: _ringing
+            ? null
+            : SafeArea(
+                top: false,
+                child: Container(
+                  margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+                  padding: const EdgeInsets.all(5),
+                  decoration: BoxDecoration(
+                    color: const Color(0xE00B111E),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0x28FFFFFF)),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      _chipBtn(
+                        'שעונים',
+                        Icons.alarm_rounded,
+                        () => setState(() {
+                          _editingAlarmIdx = null;
+                          _tab = 0;
+                        }),
+                        active: _tab == 0 && _editingAlarmIdx == null,
+                      ),
+                      _chipBtn(
+                        'ברקודים',
+                        Icons.qr_code_2_rounded,
+                        () => setState(() {
+                          _editingAlarmIdx = null;
+                          _tab = 1;
+                        }),
+                        active: _tab == 1 && _editingAlarmIdx == null,
+                      ),
+                      _chipBtn(
+                        'פוֹן קוֹל',
+                        Icons.menu_rounded,
+                        _openPhoneKolSheet,
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              _chipBtn(
-                'משימות',
-                Icons.tune_rounded,
-                () => setState(() => _tab = 1),
-                active: _tab == 1,
-              ),
-              _chipBtn(
-                'פוֹן קוֹל',
-                Icons.menu_rounded,
-                _openPhoneKolSheet,
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }
