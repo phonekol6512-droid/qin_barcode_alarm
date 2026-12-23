@@ -1,4 +1,4 @@
-name: Build BarcodeAlarm APK
+name: Build Alarm APK
 
 on:
   workflow_dispatch:
@@ -22,10 +22,13 @@ jobs:
           cache: true
       - uses: gradle/actions/setup-gradle@v4
       - run: flutter create --platforms=android --org com.phonekol.alarm .
-      - name: Configure background ForegroundService alarm, laser barcode scanner, photo capture, and boot receiver
+      - name: Configure Alarm service, enhanced ZXing scanner, custom icon, and keystore
         run: |
           python3 - << 'EOF'
+          import math
           import re
+          import struct
+          import zlib
           from pathlib import Path
 
           manifest = Path("android/app/src/main/AndroidManifest.xml")
@@ -46,7 +49,7 @@ jobs:
               '    <application'
           )
           txt = txt.replace("<application", perms, 1)
-          txt = re.sub(r'android:label="[^"]*"', 'android:label="שעון ברקוד"', txt, count=1)
+          txt = re.sub(r'android:label="[^"]*"', 'android:label="שעון מעורר"', txt, count=1)
           txt = txt.replace(
               'android:name=".MainActivity"',
               'android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"',
@@ -97,9 +100,11 @@ jobs:
               companion object {
                   const val ACTION_START = "com.phonekol.alarm.START_SERVICE"
                   const val ACTION_STOP = "com.phonekol.alarm.STOP_SERVICE"
-                  const val CH_ID = "barcode_alarm_ring_ch"
+                  const val CH_ID = "smart_alarm_ring_ch"
                   const val NOTIF_ID = 5501
                   @Volatile var isRinging = false
+                  @Volatile var activeAlarmId = ""
+                  @Volatile var activeAlarmLabel = "שעון מעורר"
               }
 
               private var player: MediaPlayer? = null
@@ -123,6 +128,11 @@ jobs:
                       stopSelf()
                       return START_NOT_STICKY
                   }
+                  val id = intent?.getStringExtra("alarmId") ?: activeAlarmId
+                  val label = intent?.getStringExtra("label")?.ifBlank { "שעון מעורר" } ?: "שעון מעורר"
+                  activeAlarmId = id
+                  activeAlarmLabel = label
+
                   ensureChannel()
                   val openIntent = Intent(this, MainActivity::class.java).apply {
                       addFlags(
@@ -131,6 +141,8 @@ jobs:
                               Intent.FLAG_ACTIVITY_CLEAR_TOP
                       )
                       putExtra("trigger_alarm", true)
+                      putExtra("alarmId", id)
+                      putExtra("label", label)
                   }
                   val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
                       (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
@@ -144,8 +156,8 @@ jobs:
                   }
                   val notif = nb
                       .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                      .setContentTitle("שעון ברקוד מצלצל")
-                      .setContentText("לחץ להשלמת משימת הכיבוי")
+                      .setContentTitle(label)
+                      .setContentText("לחץ להשלמת משימות הכיבוי")
                       .setContentIntent(fullPi)
                       .setFullScreenIntent(fullPi, true)
                       .setCategory(Notification.CATEGORY_ALARM)
@@ -193,7 +205,7 @@ jobs:
                       @Suppress("DEPRECATION")
                       wakeLock = pm.newWakeLock(
                           PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                          "BarcodeAlarm:RingLock"
+                          "SmartAlarm:RingLock"
                       ).apply { acquire(30 * 60 * 1000L) }
                   } catch (_: Exception) {}
 
@@ -262,12 +274,47 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.os.Build
+          import org.json.JSONArray
           import java.util.Calendar
+
+          object AlarmScheduler {
+              fun scheduleOne(context: Context, reqCode: Int, alarmId: String, label: String, hour: Int, minute: Int) {
+                  val cal = Calendar.getInstance().apply {
+                      set(Calendar.HOUR_OF_DAY, hour)
+                      set(Calendar.MINUTE, minute)
+                      set(Calendar.SECOND, 0)
+                      set(Calendar.MILLISECOND, 0)
+                      if (timeInMillis <= System.currentTimeMillis()) {
+                          add(Calendar.DAY_OF_YEAR, 1)
+                      }
+                  }
+                  val i = Intent(context, AlarmReceiver::class.java).apply {
+                      putExtra("alarmId", alarmId)
+                      putExtra("label", label)
+                  }
+                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+                  val pi = PendingIntent.getBroadcast(context, reqCode, i, flags)
+                  val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  am.setAlarmClock(AlarmManager.AlarmClockInfo(cal.timeInMillis, pi), pi)
+              }
+
+              fun cancelOne(context: Context, reqCode: Int) {
+                  val i = Intent(context, AlarmReceiver::class.java)
+                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+                  val pi = PendingIntent.getBroadcast(context, reqCode, i, flags)
+                  val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  am.cancel(pi)
+              }
+          }
 
           class AlarmReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent?) {
                   val svc = Intent(context, AlarmService::class.java).apply {
                       action = AlarmService.ACTION_START
+                      putExtra("alarmId", intent?.getStringExtra("alarmId") ?: "")
+                      putExtra("label", intent?.getStringExtra("label") ?: "שעון מעורר")
                   }
                   if (Build.VERSION.SDK_INT >= 26) {
                       context.startForegroundService(svc)
@@ -281,28 +328,20 @@ jobs:
               override fun onReceive(context: Context, intent: Intent?) {
                   if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
                   val sp = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-                  if (!sp.getBoolean("flutter.ba_enabled", false)) return
-                  val hour = sp.getLong("flutter.ba_hour", 7L).toInt()
-                  val minute = sp.getLong("flutter.ba_min", 0L).toInt()
-                  val cal = Calendar.getInstance().apply {
-                      set(Calendar.HOUR_OF_DAY, hour)
-                      set(Calendar.MINUTE, minute)
-                      set(Calendar.SECOND, 0)
-                      set(Calendar.MILLISECOND, 0)
-                      if (timeInMillis <= System.currentTimeMillis()) {
-                          add(Calendar.DAY_OF_YEAR, 1)
+                  val raw = sp.getString("flutter.sa_alarms_json", null) ?: return
+                  try {
+                      val arr = JSONArray(raw)
+                      for (idx in 0 until arr.length()) {
+                          val o = arr.getJSONObject(idx)
+                          if (!o.optBoolean("enabled", false)) continue
+                          val id = o.optString("id", idx.toString())
+                          val reqCode = o.optInt("reqCode", 4400 + idx)
+                          val label = o.optString("label", "שעון מעורר")
+                          val hour = o.optInt("hour", 7)
+                          val minute = o.optInt("minute", 0)
+                          AlarmScheduler.scheduleOne(context, reqCode, id, label, hour, minute)
                       }
-                  }
-                  val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                      (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
-                  val pi = PendingIntent.getBroadcast(
-                      context,
-                      4401,
-                      Intent(context, AlarmReceiver::class.java),
-                      flags
-                  )
-                  am.setAlarmClock(AlarmManager.AlarmClockInfo(cal.timeInMillis, pi), pi)
+                  } catch (_: Exception) {}
               }
           }
           """.replace("__PKG__", pkg_line)
@@ -328,13 +367,19 @@ jobs:
           import android.view.WindowManager
           import android.widget.FrameLayout
           import android.widget.TextView
+          import com.google.zxing.BarcodeFormat
           import com.google.zxing.BinaryBitmap
+          import com.google.zxing.DecodeHintType
           import com.google.zxing.MultiFormatReader
           import com.google.zxing.PlanarYUVLuminanceSource
+          import com.google.zxing.common.GlobalHistogramBinarizer
           import com.google.zxing.common.HybridBinarizer
+          import java.util.EnumMap
+          import java.util.EnumSet
+          import kotlin.math.abs
 
           class ScannerOverlayView(context: Context) : View(context) {
-              private val dimPaint = Paint().apply { color = 0xAA04070D.toInt() }
+              private val dimPaint = Paint().apply { color = 0x9904070D.toInt() }
               private val cornerPaint = Paint().apply {
                   color = Color.parseColor("#38BDF8")
                   style = Paint.Style.STROKE
@@ -354,21 +399,22 @@ jobs:
                   super.onDraw(canvas)
                   val w = width.toFloat()
                   val h = height.toFloat()
-                  val boxSize = minOf(w, h) * 0.68f
-                  val left = (w - boxSize) / 2f
-                  val top = (h - boxSize) / 2f
-                  val right = left + boxSize
-                  val bottom = top + boxSize
+                  val boxW = w * 0.80f
+                  val boxH = minOf(w, h) * 0.56f
+                  val left = (w - boxW) / 2f
+                  val top = (h - boxH) / 2f
+                  val right = left + boxW
+                  val bottom = top + boxH
                   val box = RectF(left, top, right, bottom)
 
                   val outer = Path().apply {
                       fillType = Path.FillType.EVEN_ODD
                       addRect(0f, 0f, w, h, Path.Direction.CW)
-                      addRoundRect(box, 26f, 26f, Path.Direction.CCW)
+                      addRoundRect(box, 24f, 24f, Path.Direction.CCW)
                   }
                   canvas.drawPath(outer, dimPaint)
 
-                  val cLen = boxSize * 0.16f
+                  val cLen = 38f
                   canvas.drawLine(left, top + cLen, left, top, cornerPaint)
                   canvas.drawLine(left, top, left + cLen, top, cornerPaint)
                   canvas.drawLine(right - cLen, top, right, top, cornerPaint)
@@ -378,10 +424,10 @@ jobs:
                   canvas.drawLine(right - cLen, bottom, right, bottom, cornerPaint)
                   canvas.drawLine(right, bottom, right, bottom - cLen, cornerPaint)
 
-                  val ly = top + 16f + (boxSize - 32f) * laserFrac
-                  canvas.drawLine(left + 14f, ly, right - 14f, ly, laserPaint)
+                  val ly = top + 14f + (boxH - 28f) * laserFrac
+                  canvas.drawLine(left + 12f, ly, right - 12f, ly, laserPaint)
 
-                  laserFrac += 0.022f * dir
+                  laserFrac += 0.025f * dir
                   if (laserFrac >= 1f) {
                       laserFrac = 1f
                       dir = -1f
@@ -411,6 +457,20 @@ jobs:
                           WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                           WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
                   )
+                  val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java)
+                  hints[DecodeHintType.TRY_HARDER] = true
+                  hints[DecodeHintType.POSSIBLE_FORMATS] = EnumSet.of(
+                      BarcodeFormat.EAN_13,
+                      BarcodeFormat.EAN_8,
+                      BarcodeFormat.UPC_A,
+                      BarcodeFormat.UPC_E,
+                      BarcodeFormat.CODE_128,
+                      BarcodeFormat.CODE_39,
+                      BarcodeFormat.ITF,
+                      BarcodeFormat.QR_CODE
+                  )
+                  reader.setHints(hints)
+
                   val rawAllowed = intent.getStringArrayListExtra("allowed") ?: arrayListOf()
                   allowedCodes = rawAllowed.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
                   photoMode = intent.getBooleanExtra("photoMode", false)
@@ -425,15 +485,15 @@ jobs:
 
                   val tv = TextView(this).apply {
                       text = when {
-                          photoMode -> "לחץ על מקש האמצע (OK) או על המסך לצילום תמונת בוקר"
-                          allowedCodes.isEmpty() -> "מקם את הברקוד בתוך המסגרת • OK לפנס"
-                          else -> "סרוק אחד הברקודים השמורים בתוך המסגרת • OK לפנס"
+                          photoMode -> "לחץ על OK או על המסך לצילום התמונה"
+                          allowedCodes.isEmpty() -> "מקם ברקוד במסגרת • הקשה לפוקוס • OK לפנס"
+                          else -> "סרוק אחד הברקודים השמורים • הקשה לפוקוס • OK לפנס"
                       }
                       setTextColor(Color.WHITE)
-                      setBackgroundColor(0xBB04070D.toInt())
-                      textSize = 15f
+                      setBackgroundColor(0xC004070D.toInt())
+                      textSize = 14.5f
                       gravity = Gravity.CENTER
-                      setPadding(24, 28, 24, 28)
+                      setPadding(20, 26, 20, 26)
                   }
                   statusView = tv
                   root.addView(tv, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
@@ -442,7 +502,7 @@ jobs:
                       if (photoMode) {
                           capturePhotoAndFinish()
                       } else {
-                          toggleTorch()
+                          triggerAutoFocus()
                       }
                   }
                   setContentView(root)
@@ -461,6 +521,12 @@ jobs:
                       return true
                   }
                   return super.onKeyDown(keyCode, event)
+              }
+
+              private fun triggerAutoFocus() {
+                  try {
+                      camera?.autoFocus { _, _ -> }
+                  } catch (_: Exception) {}
               }
 
               private fun toggleTorch() {
@@ -500,13 +566,26 @@ jobs:
                       val cam = Camera.open()
                       camera = cam
                       val params = cam.parameters
+                      val sizes = params.supportedPreviewSizes
+                      if (!sizes.isNullOrEmpty()) {
+                          val best = sizes.minByOrNull { abs(it.width * it.height - 960 * 720) }
+                          if (best != null) {
+                              params.setPreviewSize(best.width, best.height)
+                          }
+                      }
                       val focusModes = params.supportedFocusModes
                       if (focusModes != null) {
-                          if (focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)) {
-                              params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE
-                          } else if (focusModes.contains(Camera.Parameters.FOCUS_MODE_AUTO)) {
-                              params.focusMode = Camera.Parameters.FOCUS_MODE_AUTO
+                          when {
+                              focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE) ->
+                                  params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE
+                              focusModes.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO) ->
+                                  params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO
+                              focusModes.contains(Camera.Parameters.FOCUS_MODE_AUTO) ->
+                                  params.focusMode = Camera.Parameters.FOCUS_MODE_AUTO
                           }
+                      }
+                      if (params.isAutoExposureLockSupported) {
+                          params.autoExposureLock = false
                       }
                       cam.parameters = params
                       cam.setDisplayOrientation(90)
@@ -529,11 +608,11 @@ jobs:
               override fun onPreviewFrame(data: ByteArray?, cam: Camera?) {
                   if (done || photoMode || data == null || cam == null) return
                   val now = System.currentTimeMillis()
-                  if (now - lastDecodeMs < 130L) return
+                  if (now - lastDecodeMs < 55L) return
                   lastDecodeMs = now
 
                   val size = try { cam.parameters.previewSize } catch (_: Exception) { return } ?: return
-                  val text = decodeAnyOrientation(data, size.width, size.height) ?: return
+                  val text = fastDecode(data, size.width, size.height) ?: return
 
                   if (allowedCodes.isEmpty() || allowedCodes.contains(text)) {
                       done = true
@@ -542,34 +621,52 @@ jobs:
                       finish()
                   } else {
                       runOnUiThread {
-                          statusView?.text = "ברקוד ($text) אינו ברשימה השמורה"
+                          statusView?.text = "ברקוד ($text) לא תואם לרשימה השמורה"
                       }
                   }
               }
 
-              private fun decodeAnyOrientation(yuv: ByteArray, w: Int, h: Int): String? {
+              private fun tryDecodeSource(src: PlanarYUVLuminanceSource): String? {
                   try {
-                      val src = PlanarYUVLuminanceSource(yuv, w, h, 0, 0, w, h, false)
                       return reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text?.trim()
                   } catch (_: Exception) {
                   } finally {
                       reader.reset()
                   }
                   try {
-                      val rotated = ByteArray(yuv.size)
-                      var i = 0
-                      for (x in 0 until w) {
-                          for (y in h - 1 downTo 0) {
-                              rotated[i++] = yuv[y * w + x]
-                          }
-                      }
-                      val src = PlanarYUVLuminanceSource(rotated, h, w, 0, 0, h, w, false)
-                      return reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text?.trim()
+                      return reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(src))).text?.trim()
+                  } catch (_: Exception) {
+                  } finally {
+                      reader.reset()
+                  }
+                  try {
+                      return reader.decodeWithState(BinaryBitmap(HybridBinarizer(src.invert()))).text?.trim()
                   } catch (_: Exception) {
                   } finally {
                       reader.reset()
                   }
                   return null
+              }
+
+              private fun fastDecode(yuv: ByteArray, w: Int, h: Int): String? {
+                  val cw = (w * 0.82f).toInt()
+                  val ch = (h * 0.82f).toInt()
+                  val cl = (w - cw) / 2
+                  val ct = (h - ch) / 2
+                  tryDecodeSource(PlanarYUVLuminanceSource(yuv, w, h, cl, ct, cw, ch, false))?.let { return it }
+
+                  val rotated = ByteArray(yuv.size)
+                  var i = 0
+                  for (x in 0 until w) {
+                      for (y in h - 1 downTo 0) {
+                          rotated[i++] = yuv[y * w + x]
+                      }
+                  }
+                  val rcw = (h * 0.82f).toInt()
+                  val rch = (w * 0.82f).toInt()
+                  val rcl = (h - rcw) / 2
+                  val rct = (w - rch) / 2
+                  return tryDecodeSource(PlanarYUVLuminanceSource(rotated, h, w, rcl, rct, rcw, rch, false))
               }
 
               private fun releaseCam() {
@@ -593,8 +690,6 @@ jobs:
 
           import android.Manifest
           import android.app.Activity
-          import android.app.AlarmManager
-          import android.app.PendingIntent
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
@@ -610,7 +705,6 @@ jobs:
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
-          import java.util.Calendar
           import kotlin.math.sqrt
 
           class MainActivity : FlutterActivity(), SensorEventListener {
@@ -648,7 +742,7 @@ jobs:
                   val z = event.values[2]
                   val g = sqrt((x * x + y * y + z * z).toDouble()) / SensorManager.GRAVITY_EARTH
                   val now = System.currentTimeMillis()
-                  if (g > 2.25 && now - lastShakeMs > 300L) {
+                  if (g > 2.15 && now - lastShakeMs > 280L) {
                       lastShakeMs = now
                       runOnUiThread { channel?.invokeMethod("onShake", null) }
                   }
@@ -660,7 +754,13 @@ jobs:
                   super.onNewIntent(intent)
                   if (intent.getBooleanExtra("trigger_alarm", false)) {
                       wakeScreen()
-                      channel?.invokeMethod("onAlarmFired", null)
+                      channel?.invokeMethod(
+                          "onAlarmFired",
+                          mapOf(
+                              "alarmId" to (intent.getStringExtra("alarmId") ?: AlarmService.activeAlarmId),
+                              "label" to (intent.getStringExtra("label") ?: AlarmService.activeAlarmLabel)
+                          )
+                      )
                   }
               }
 
@@ -709,19 +809,25 @@ jobs:
                               startActivityForResult(i, SCAN_REQ)
                           }
                           "scheduleAlarm" -> {
+                              val reqCode = call.argument<Int>("reqCode") ?: 4401
+                              val alarmId = call.argument<String>("alarmId") ?: ""
+                              val label = call.argument<String>("label") ?: "שעון מעורר"
                               val hour = call.argument<Int>("hour") ?: 7
                               val minute = call.argument<Int>("minute") ?: 0
-                              result.success(scheduleDaily(hour, minute))
+                              AlarmScheduler.scheduleOne(this, reqCode, alarmId, label, hour, minute)
+                              result.success(true)
                           }
                           "cancelAlarm" -> {
-                              val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                              am.cancel(alarmPendingIntent())
+                              val reqCode = call.argument<Int>("reqCode") ?: 4401
+                              AlarmScheduler.cancelOne(this, reqCode)
                               result.success(true)
                           }
                           "startRing" -> {
                               wakeScreen()
                               val svc = Intent(this, AlarmService::class.java).apply {
                                   action = AlarmService.ACTION_START
+                                  putExtra("alarmId", call.argument<String>("alarmId") ?: "")
+                                  putExtra("label", call.argument<String>("label") ?: "שעון מעורר")
                               }
                               if (Build.VERSION.SDK_INT >= 26) {
                                   startForegroundService(svc)
@@ -737,8 +843,14 @@ jobs:
                               startService(svc)
                               result.success(true)
                           }
-                          "isRinging" -> {
-                              result.success(AlarmService.isRinging)
+                          "getRingState" -> {
+                              result.success(
+                                  mapOf(
+                                      "ringing" to AlarmService.isRinging,
+                                      "alarmId" to AlarmService.activeAlarmId,
+                                      "label" to AlarmService.activeAlarmLabel
+                                  )
+                              )
                           }
                           else -> result.notImplemented()
                       }
@@ -758,29 +870,6 @@ jobs:
                       }
                   }
               }
-
-              private fun alarmPendingIntent(): PendingIntent {
-                  val i = Intent(this, AlarmReceiver::class.java)
-                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                      (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
-                  return PendingIntent.getBroadcast(this, 4401, i, flags)
-              }
-
-              private fun scheduleDaily(hour: Int, minute: Int): Long {
-                  val cal = Calendar.getInstance().apply {
-                      set(Calendar.HOUR_OF_DAY, hour)
-                      set(Calendar.MINUTE, minute)
-                      set(Calendar.SECOND, 0)
-                      set(Calendar.MILLISECOND, 0)
-                      if (timeInMillis <= System.currentTimeMillis()) {
-                          add(Calendar.DAY_OF_YEAR, 1)
-                      }
-                  }
-                  val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                  val pi = alarmPendingIntent()
-                  am.setAlarmClock(AlarmManager.AlarmClockInfo(cal.timeInMillis, pi), pi)
-                  return cal.timeInMillis
-              }
           }
           """.replace("__PKG__", pkg_line)
               kt_path.write_text(main_code, encoding="utf-8")
@@ -799,6 +888,66 @@ jobs:
                       else:
                           gtxt += f"\ndependencies {{\n    {dep}\n}}\n"
                       gp.write_text(gtxt, encoding="utf-8")
+
+          def render_alarm_icon(size: int) -> bytes:
+              def chunk(ctype: bytes, data: bytes) -> bytes:
+                  crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                  return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
+
+              cx = cy = size / 2.0
+              s = size / 64.0
+              rows = bytearray()
+              for y in range(size):
+                  rows.append(0)
+                  for x in range(size):
+                      dx = (x + 0.5) - cx
+                      dy = (y + 0.5) - cy
+                      d = math.hypot(dx, dy)
+                      r, g, b, a = 5, 9, 18, 255
+                      if d <= 29.0 * s:
+                          t = y / max(1, size - 1)
+                          r = int(18 * (1 - t) + 5 * t)
+                          g = int(32 * (1 - t) + 9 * t)
+                          b = int(60 * (1 - t) + 20 * t)
+                      if abs(d - 20.5 * s) <= 2.3 * s:
+                          t = (dx + 20.5 * s) / (41.0 * s)
+                          r = int(56 * (1 - t) + 244 * t)
+                          g = int(189 * (1 - t) + 114 * t)
+                          b = int(248 * (1 - t) + 182 * t)
+                      # פעמונים עליונים
+                      for bx in (-15.5 * s, 15.5 * s):
+                          if math.hypot(dx - bx, dy + 19.5 * s) <= 6.2 * s:
+                              r, g, b = 56, 189, 248
+                      # מחוג שעה ומחוג דקה
+                      if abs(dx) <= 1.8 * s and dy >= -11.5 * s and dy <= 1.5 * s:
+                          r, g, b = 255, 255, 255
+                      if dx >= -1.0 * s and dx <= 10.0 * s and abs(dy - dx * 0.45) <= 1.7 * s:
+                          r, g, b = 244, 114, 182
+                      if d <= 2.8 * s:
+                          r, g, b = 56, 189, 248
+                      rows.extend((r, g, b, a))
+
+              ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              return (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+                  + chunk(b"IEND", b"")
+              )
+
+          res_root = Path("android/app/src/main/res")
+          for folder, px in [
+              ("mipmap-mdpi", 48),
+              ("mipmap-hdpi", 72),
+              ("mipmap-xhdpi", 96),
+              ("mipmap-xxhdpi", 144),
+              ("mipmap-xxxhdpi", 192),
+          ]:
+              out_dir = res_root / folder
+              out_dir.mkdir(parents=True, exist_ok=True)
+              icon_bytes = render_alarm_icon(px)
+              (out_dir / "ic_launcher.png").write_bytes(icon_bytes)
+              (out_dir / "ic_launcher_round.png").write_bytes(icon_bytes)
           EOF
           mkdir -p "$HOME/.android"
           rm -f "$HOME/.android/debug.keystore"
@@ -807,13 +956,13 @@ jobs:
             -alias androiddebugkey \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass android -keypass android \
-            -dname "CN=BarcodeAlarm, O=PhoneKol, L=Jerusalem, C=IL"
+            -dname "CN=SmartAlarm, O=PhoneKol, L=Jerusalem, C=IL"
       - run: flutter pub get
       - run: flutter build apk --release --target-platform android-arm64
-      - run: cp build/app/outputs/flutter-apk/app-release.apk BarcodeAlarm.apk
+      - run: cp build/app/outputs/flutter-apk/app-release.apk SmartAlarm.apk
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: שעון ברקוד APK
-          body: שעון מעורר אופליין עם שירות רקע, מסגרת לייזר, ניהול ברקודים ומשימות כיבוי
-          files: BarcodeAlarm.apk
+          name: שעון מעורר APK
+          body: שעון מעורר אופליין עם לוגו מותאם, שעונים מרובים, שמות ומשימות משולבות
+          files: SmartAlarm.apk
