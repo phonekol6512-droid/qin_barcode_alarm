@@ -22,7 +22,7 @@ jobs:
           cache: true
       - uses: gradle/actions/setup-gradle@v4
       - run: flutter create --platforms=android --org com.phonekol.alarm .
-      - name: Configure offline native alarm + ZXing camera scanner
+      - name: Configure background ForegroundService alarm, laser barcode scanner, photo capture, and boot receiver
         run: |
           python3 - << 'EOF'
           import re
@@ -38,7 +38,10 @@ jobs:
               '    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>\n'
               '    <uses-permission android:name="android.permission.WAKE_LOCK"/>\n'
               '    <uses-permission android:name="android.permission.VIBRATE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>\n'
               '    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>\n'
+              '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>\n'
               '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
               '    <application'
           )
@@ -51,7 +54,13 @@ jobs:
           )
           extra_xml = (
               '        <activity android:name=".ScanActivity" android:screenOrientation="portrait" android:showWhenLocked="true" android:turnScreenOn="true" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/>\n'
+              '        <service android:name=".AlarmService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>\n'
               '        <receiver android:name=".AlarmReceiver" android:exported="false"/>\n'
+              '        <receiver android:name=".BootReceiver" android:exported="true">\n'
+              '            <intent-filter>\n'
+              '                <action android:name="android.intent.action.BOOT_COMPLETED"/>\n'
+              '            </intent-filter>\n'
+              '        </receiver>\n'
               '    </application>'
           )
           txt = txt.replace("</application>", extra_xml, 1)
@@ -63,21 +72,237 @@ jobs:
               pkg_m = re.search(r"^package\s+([^\s]+)", kt_path.read_text(encoding="utf-8"), re.M)
               pkg_line = f"package {pkg_m.group(1)}" if pkg_m else "package com.phonekol.alarm.qin_barcode_alarm"
 
+              service_code = """__PKG__
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.media.AudioAttributes
+          import android.media.AudioManager
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+
+          class AlarmService : Service() {
+              companion object {
+                  const val ACTION_START = "com.phonekol.alarm.START_SERVICE"
+                  const val ACTION_STOP = "com.phonekol.alarm.STOP_SERVICE"
+                  const val CH_ID = "barcode_alarm_ring_ch"
+                  const val NOTIF_ID = 5501
+                  @Volatile var isRinging = false
+              }
+
+              private var player: MediaPlayer? = null
+              private var vibrator: Vibrator? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+              private val handler = Handler(Looper.getMainLooper())
+              private val volKeeper = object : Runnable {
+                  override fun run() {
+                      if (!isRinging) return
+                      boostMax()
+                      handler.postDelayed(this, 1800L)
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopAlarm()
+                      stopForeground(true)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  ensureChannel()
+                  val openIntent = Intent(this, MainActivity::class.java).apply {
+                      addFlags(
+                          Intent.FLAG_ACTIVITY_NEW_TASK or
+                              Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                              Intent.FLAG_ACTIVITY_CLEAR_TOP
+                      )
+                      putExtra("trigger_alarm", true)
+                  }
+                  val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+                  val fullPi = PendingIntent.getActivity(this, 101, openIntent, piFlags)
+
+                  val nb = if (Build.VERSION.SDK_INT >= 26) {
+                      Notification.Builder(this, CH_ID)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                  }
+                  val notif = nb
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("שעון ברקוד מצלצל")
+                      .setContentText("לחץ להשלמת משימת הכיבוי")
+                      .setContentIntent(fullPi)
+                      .setFullScreenIntent(fullPi, true)
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setVisibility(Notification.VISIBILITY_PUBLIC)
+                      .setOngoing(true)
+                      .build()
+
+                  startForeground(NOTIF_ID, notif)
+                  startAlarm()
+                  try { startActivity(openIntent) } catch (_: Exception) {}
+                  return START_STICKY
+              }
+
+              private fun ensureChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val ch = NotificationChannel(
+                          CH_ID,
+                          "התראות שעון מעורר",
+                          NotificationManager.IMPORTANCE_HIGH
+                      ).apply {
+                          lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                          setBypassDnd(true)
+                      }
+                      nm.createNotificationChannel(ch)
+                  }
+              }
+
+              private fun boostMax() {
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am.setStreamVolume(
+                          AudioManager.STREAM_ALARM,
+                          am.getStreamMaxVolume(AudioManager.STREAM_ALARM),
+                          0
+                      )
+                  } catch (_: Exception) {}
+              }
+
+              private fun startAlarm() {
+                  if (isRinging) return
+                  isRinging = true
+                  try {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      @Suppress("DEPRECATION")
+                      wakeLock = pm.newWakeLock(
+                          PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                          "BarcodeAlarm:RingLock"
+                      ).apply { acquire(30 * 60 * 1000L) }
+                  } catch (_: Exception) {}
+
+                  boostMax()
+                  handler.removeCallbacks(volKeeper)
+                  handler.postDelayed(volKeeper, 1800L)
+
+                  try {
+                      val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                      player = MediaPlayer().apply {
+                          setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_ALARM)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                  .build()
+                          )
+                          setDataSource(applicationContext, uri)
+                          isLooping = true
+                          prepare()
+                          start()
+                      }
+                  } catch (_: Exception) {}
+
+                  try {
+                      @Suppress("DEPRECATION")
+                      val vib = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                      vibrator = vib
+                      val pat = longArrayOf(0, 650, 320)
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          vib.vibrate(VibrationEffect.createWaveform(pat, 0))
+                      } else {
+                          @Suppress("DEPRECATION")
+                          vib.vibrate(pat, 0)
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun stopAlarm() {
+                  isRinging = false
+                  handler.removeCallbacks(volKeeper)
+                  try { player?.stop() } catch (_: Exception) {}
+                  try { player?.release() } catch (_: Exception) {}
+                  player = null
+                  try { vibrator?.cancel() } catch (_: Exception) {}
+                  vibrator = null
+                  try {
+                      if (wakeLock?.isHeld == true) wakeLock?.release()
+                  } catch (_: Exception) {}
+                  wakeLock = null
+              }
+
+              override fun onDestroy() {
+                  stopAlarm()
+                  super.onDestroy()
+              }
+          }
+          """.replace("__PKG__", pkg_line)
+              (kt_path.parent / "AlarmService.kt").write_text(service_code, encoding="utf-8")
+
               receiver_code = """__PKG__
 
+          import android.app.AlarmManager
+          import android.app.PendingIntent
           import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
+          import android.os.Build
+          import java.util.Calendar
 
           class AlarmReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent?) {
-                  val open = Intent(context, MainActivity::class.java).apply {
-                      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                          Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                          Intent.FLAG_ACTIVITY_CLEAR_TOP
-                      putExtra("trigger_alarm", true)
+                  val svc = Intent(context, AlarmService::class.java).apply {
+                      action = AlarmService.ACTION_START
                   }
-                  context.startActivity(open)
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      context.startForegroundService(svc)
+                  } else {
+                      context.startService(svc)
+                  }
+              }
+          }
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent?) {
+                  if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+                  val sp = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                  if (!sp.getBoolean("flutter.ba_enabled", false)) return
+                  val hour = sp.getLong("flutter.ba_hour", 7L).toInt()
+                  val minute = sp.getLong("flutter.ba_min", 0L).toInt()
+                  val cal = Calendar.getInstance().apply {
+                      set(Calendar.HOUR_OF_DAY, hour)
+                      set(Calendar.MINUTE, minute)
+                      set(Calendar.SECOND, 0)
+                      set(Calendar.MILLISECOND, 0)
+                      if (timeInMillis <= System.currentTimeMillis()) {
+                          add(Calendar.DAY_OF_YEAR, 1)
+                      }
+                  }
+                  val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+                  val pi = PendingIntent.getBroadcast(
+                      context,
+                      4401,
+                      Intent(context, AlarmReceiver::class.java),
+                      flags
+                  )
+                  am.setAlarmClock(AlarmManager.AlarmClockInfo(cal.timeInMillis, pi), pi)
               }
           }
           """.replace("__PKG__", pkg_line)
@@ -86,14 +311,20 @@ jobs:
               scan_code = """__PKG__
 
           import android.app.Activity
+          import android.content.Context
           import android.content.Intent
+          import android.graphics.Canvas
           import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
           import android.hardware.Camera
           import android.os.Bundle
           import android.view.Gravity
           import android.view.KeyEvent
           import android.view.SurfaceHolder
           import android.view.SurfaceView
+          import android.view.View
           import android.view.WindowManager
           import android.widget.FrameLayout
           import android.widget.TextView
@@ -102,13 +333,74 @@ jobs:
           import com.google.zxing.PlanarYUVLuminanceSource
           import com.google.zxing.common.HybridBinarizer
 
+          class ScannerOverlayView(context: Context) : View(context) {
+              private val dimPaint = Paint().apply { color = 0xAA04070D.toInt() }
+              private val cornerPaint = Paint().apply {
+                  color = Color.parseColor("#38BDF8")
+                  style = Paint.Style.STROKE
+                  strokeWidth = 7f
+                  strokeCap = Paint.Cap.ROUND
+                  isAntiAlias = true
+              }
+              private val laserPaint = Paint().apply {
+                  color = Color.parseColor("#F43F5E")
+                  strokeWidth = 4.5f
+                  isAntiAlias = true
+              }
+              private var laserFrac = 0.05f
+              private var dir = 1f
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val boxSize = minOf(w, h) * 0.68f
+                  val left = (w - boxSize) / 2f
+                  val top = (h - boxSize) / 2f
+                  val right = left + boxSize
+                  val bottom = top + boxSize
+                  val box = RectF(left, top, right, bottom)
+
+                  val outer = Path().apply {
+                      fillType = Path.FillType.EVEN_ODD
+                      addRect(0f, 0f, w, h, Path.Direction.CW)
+                      addRoundRect(box, 26f, 26f, Path.Direction.CCW)
+                  }
+                  canvas.drawPath(outer, dimPaint)
+
+                  val cLen = boxSize * 0.16f
+                  canvas.drawLine(left, top + cLen, left, top, cornerPaint)
+                  canvas.drawLine(left, top, left + cLen, top, cornerPaint)
+                  canvas.drawLine(right - cLen, top, right, top, cornerPaint)
+                  canvas.drawLine(right, top, right, top + cLen, cornerPaint)
+                  canvas.drawLine(left, bottom - cLen, left, bottom, cornerPaint)
+                  canvas.drawLine(left, bottom, left + cLen, bottom, cornerPaint)
+                  canvas.drawLine(right - cLen, bottom, right, bottom, cornerPaint)
+                  canvas.drawLine(right, bottom, right, bottom - cLen, cornerPaint)
+
+                  val ly = top + 16f + (boxSize - 32f) * laserFrac
+                  canvas.drawLine(left + 14f, ly, right - 14f, ly, laserPaint)
+
+                  laserFrac += 0.022f * dir
+                  if (laserFrac >= 1f) {
+                      laserFrac = 1f
+                      dir = -1f
+                  } else if (laserFrac <= 0f) {
+                      laserFrac = 0f
+                      dir = 1f
+                  }
+                  postInvalidateDelayed(22L)
+              }
+          }
+
           @Suppress("DEPRECATION")
           class ScanActivity : Activity(), SurfaceHolder.Callback, Camera.PreviewCallback {
               private var camera: Camera? = null
-              private var surfaceView: SurfaceView? = null
               private var statusView: TextView? = null
               private val reader = MultiFormatReader()
-              private var expectedCode: String = ""
+              private var allowedCodes: Set<String> = emptySet()
+              private var photoMode = false
+              private var torchOn = false
               private var done = false
               private var lastDecodeMs = 0L
 
@@ -119,36 +411,88 @@ jobs:
                           WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                           WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
                   )
-                  expectedCode = intent.getStringExtra("expected") ?: ""
+                  val rawAllowed = intent.getStringArrayListExtra("allowed") ?: arrayListOf()
+                  allowedCodes = rawAllowed.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+                  photoMode = intent.getBooleanExtra("photoMode", false)
 
                   val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
                   val sv = SurfaceView(this)
                   sv.holder.addCallback(this)
-                  surfaceView = sv
                   root.addView(sv, FrameLayout.LayoutParams(-1, -1))
+                  if (!photoMode) {
+                      root.addView(ScannerOverlayView(this), FrameLayout.LayoutParams(-1, -1))
+                  }
 
                   val tv = TextView(this).apply {
-                      text = if (expectedCode.isEmpty()) {
-                          "כוונו את המצלמה לברקוד לשמירה"
-                      } else {
-                          "סרקו את הברקוד השמור לכיבוי השעון"
+                      text = when {
+                          photoMode -> "לחץ על מקש האמצע (OK) או על המסך לצילום תמונת בוקר"
+                          allowedCodes.isEmpty() -> "מקם את הברקוד בתוך המסגרת • OK לפנס"
+                          else -> "סרוק אחד הברקודים השמורים בתוך המסגרת • OK לפנס"
                       }
                       setTextColor(Color.WHITE)
-                      setBackgroundColor(0xAA04070D.toInt())
-                      textSize = 16f
+                      setBackgroundColor(0xBB04070D.toInt())
+                      textSize = 15f
                       gravity = Gravity.CENTER
                       setPadding(24, 28, 24, 28)
                   }
                   statusView = tv
                   root.addView(tv, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+                  root.setOnClickListener {
+                      if (photoMode) {
+                          capturePhotoAndFinish()
+                      } else {
+                          toggleTorch()
+                      }
+                  }
                   setContentView(root)
               }
 
               override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-                  if (keyCode == KeyEvent.KEYCODE_BACK && expectedCode.isNotEmpty()) {
+                  if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                      if (photoMode) {
+                          capturePhotoAndFinish()
+                      } else {
+                          toggleTorch()
+                      }
+                      return true
+                  }
+                  if (keyCode == KeyEvent.KEYCODE_BACK && (allowedCodes.isNotEmpty() || photoMode)) {
                       return true
                   }
                   return super.onKeyDown(keyCode, event)
+              }
+
+              private fun toggleTorch() {
+                  val cam = camera ?: return
+                  try {
+                      val p = cam.parameters
+                      val supported = p.supportedFlashModes ?: return
+                      if (!torchOn && supported.contains(Camera.Parameters.FLASH_MODE_TORCH)) {
+                          p.flashMode = Camera.Parameters.FLASH_MODE_TORCH
+                          cam.parameters = p
+                          torchOn = true
+                      } else if (supported.contains(Camera.Parameters.FLASH_MODE_OFF)) {
+                          p.flashMode = Camera.Parameters.FLASH_MODE_OFF
+                          cam.parameters = p
+                          torchOn = false
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun capturePhotoAndFinish() {
+                  if (done) return
+                  val cam = camera ?: return
+                  done = true
+                  try {
+                      cam.takePicture(null, null) { _, _ ->
+                          releaseCam()
+                          setResult(Activity.RESULT_OK, Intent().putExtra("barcode", "PHOTO_OK"))
+                          finish()
+                      }
+                  } catch (_: Exception) {
+                      done = false
+                  }
               }
 
               override fun surfaceCreated(holder: SurfaceHolder) {
@@ -167,7 +511,9 @@ jobs:
                       cam.parameters = params
                       cam.setDisplayOrientation(90)
                       cam.setPreviewDisplay(holder)
-                      cam.setPreviewCallback(this)
+                      if (!photoMode) {
+                          cam.setPreviewCallback(this)
+                      }
                       cam.startPreview()
                   } catch (e: Exception) {
                       statusView?.text = "שגיאה בפתיחת מצלמה: ${e.message ?: "לא זמינה"}"
@@ -181,24 +527,22 @@ jobs:
               }
 
               override fun onPreviewFrame(data: ByteArray?, cam: Camera?) {
-                  if (done || data == null || cam == null) return
+                  if (done || photoMode || data == null || cam == null) return
                   val now = System.currentTimeMillis()
-                  if (now - lastDecodeMs < 140L) return
+                  if (now - lastDecodeMs < 130L) return
                   lastDecodeMs = now
 
                   val size = try { cam.parameters.previewSize } catch (_: Exception) { return } ?: return
-                  val w = size.width
-                  val h = size.height
-                  val text = decodeAnyOrientation(data, w, h) ?: return
+                  val text = decodeAnyOrientation(data, size.width, size.height) ?: return
 
-                  if (expectedCode.isEmpty() || text == expectedCode) {
+                  if (allowedCodes.isEmpty() || allowedCodes.contains(text)) {
                       done = true
                       releaseCam()
                       setResult(Activity.RESULT_OK, Intent().putExtra("barcode", text))
                       finish()
                   } else {
                       runOnUiThread {
-                          statusView?.text = "ברקוד שגוי ($text) — נסו שוב"
+                          statusView?.text = "ברקוד ($text) אינו ברשימה השמורה"
                       }
                   }
               }
@@ -206,8 +550,7 @@ jobs:
               private fun decodeAnyOrientation(yuv: ByteArray, w: Int, h: Int): String? {
                   try {
                       val src = PlanarYUVLuminanceSource(yuv, w, h, 0, 0, w, h, false)
-                      val bmp = BinaryBitmap(HybridBinarizer(src))
-                      return reader.decodeWithState(bmp).text?.trim()
+                      return reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text?.trim()
                   } catch (_: Exception) {
                   } finally {
                       reader.reset()
@@ -221,8 +564,7 @@ jobs:
                           }
                       }
                       val src = PlanarYUVLuminanceSource(rotated, h, w, 0, 0, h, w, false)
-                      val bmp = BinaryBitmap(HybridBinarizer(src))
-                      return reader.decodeWithState(bmp).text?.trim()
+                      return reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text?.trim()
                   } catch (_: Exception) {
                   } finally {
                       reader.reset()
@@ -256,14 +598,12 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
-          import android.media.AudioAttributes
-          import android.media.AudioManager
-          import android.media.MediaPlayer
-          import android.media.RingtoneManager
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
           import android.os.Build
           import android.os.Bundle
-          import android.os.VibrationEffect
-          import android.os.Vibrator
           import android.view.WindowManager
           import androidx.core.app.ActivityCompat
           import androidx.core.content.ContextCompat
@@ -271,29 +611,55 @@ jobs:
           import io.flutter.embedding.engine.FlutterEngine
           import io.flutter.plugin.common.MethodChannel
           import java.util.Calendar
+          import kotlin.math.sqrt
 
-          class MainActivity : FlutterActivity() {
+          class MainActivity : FlutterActivity(), SensorEventListener {
               private val CHANNEL = "com.phonekol.alarm/native"
               private val SCAN_REQ = 8201
-              private var player: MediaPlayer? = null
-              private var vibrator: Vibrator? = null
               private var channel: MethodChannel? = null
               private var pendingScanResult: MethodChannel.Result? = null
-              private var pendingTrigger = false
+              private var sensorManager: SensorManager? = null
+              private var lastShakeMs = 0L
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  if (intent?.getBooleanExtra("trigger_alarm", false) == true) {
-                      pendingTrigger = true
+                  if (intent?.getBooleanExtra("trigger_alarm", false) == true || AlarmService.isRinging) {
                       wakeScreen()
                   }
+                  sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
               }
+
+              override fun onResume() {
+                  super.onResume()
+                  sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
+                      sensorManager?.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+                  }
+              }
+
+              override fun onPause() {
+                  sensorManager?.unregisterListener(this)
+                  super.onPause()
+              }
+
+              override fun onSensorChanged(event: SensorEvent?) {
+                  if (event == null || !AlarmService.isRinging) return
+                  val x = event.values[0]
+                  val y = event.values[1]
+                  val z = event.values[2]
+                  val g = sqrt((x * x + y * y + z * z).toDouble()) / SensorManager.GRAVITY_EARTH
+                  val now = System.currentTimeMillis()
+                  if (g > 2.25 && now - lastShakeMs > 300L) {
+                      lastShakeMs = now
+                      runOnUiThread { channel?.invokeMethod("onShake", null) }
+                  }
+              }
+
+              override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
               override fun onNewIntent(intent: Intent) {
                   super.onNewIntent(intent)
                   if (intent.getBooleanExtra("trigger_alarm", false)) {
                       wakeScreen()
-                      startRinging()
                       channel?.invokeMethod("onAlarmFired", null)
                   }
               }
@@ -333,10 +699,12 @@ jobs:
                               result.success(true)
                           }
                           "scanBarcode" -> {
-                              val expected = call.argument<String>("expected") ?: ""
+                              val allowed = call.argument<List<String>>("allowed") ?: emptyList()
+                              val photoMode = call.argument<Boolean>("photoMode") ?: false
                               pendingScanResult = result
                               val i = Intent(this, ScanActivity::class.java).apply {
-                                  putExtra("expected", expected)
+                                  putStringArrayListExtra("allowed", ArrayList(allowed))
+                                  putExtra("photoMode", photoMode)
                               }
                               startActivityForResult(i, SCAN_REQ)
                           }
@@ -346,27 +714,31 @@ jobs:
                               result.success(scheduleDaily(hour, minute))
                           }
                           "cancelAlarm" -> {
-                              cancelScheduled()
+                              val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                              am.cancel(alarmPendingIntent())
                               result.success(true)
                           }
                           "startRing" -> {
                               wakeScreen()
-                              startRinging()
+                              val svc = Intent(this, AlarmService::class.java).apply {
+                                  action = AlarmService.ACTION_START
+                              }
+                              if (Build.VERSION.SDK_INT >= 26) {
+                                  startForegroundService(svc)
+                              } else {
+                                  startService(svc)
+                              }
                               result.success(true)
                           }
                           "stopRing" -> {
-                              stopRinging()
+                              val svc = Intent(this, AlarmService::class.java).apply {
+                                  action = AlarmService.ACTION_STOP
+                              }
+                              startService(svc)
                               result.success(true)
                           }
-                          "boostVolume" -> {
-                              forceAlarmMaxVolume()
-                              result.success(true)
-                          }
-                          "consumePendingTrigger" -> {
-                              val hit = pendingTrigger
-                              pendingTrigger = false
-                              if (hit) startRinging()
-                              result.success(hit)
+                          "isRinging" -> {
+                              result.success(AlarmService.isRinging)
                           }
                           else -> result.notImplemented()
                       }
@@ -409,67 +781,6 @@ jobs:
                   am.setAlarmClock(AlarmManager.AlarmClockInfo(cal.timeInMillis, pi), pi)
                   return cal.timeInMillis
               }
-
-              private fun cancelScheduled() {
-                  val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                  am.cancel(alarmPendingIntent())
-              }
-
-              private fun forceAlarmMaxVolume() {
-                  try {
-                      val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                      val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-                      audio.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
-                  } catch (_: Exception) {}
-              }
-
-              private fun startRinging() {
-                  if (player?.isPlaying == true) return
-                  forceAlarmMaxVolume()
-                  try {
-                      val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                          ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                      val mp = MediaPlayer().apply {
-                          setAudioAttributes(
-                              AudioAttributes.Builder()
-                                  .setUsage(AudioAttributes.USAGE_ALARM)
-                                  .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                  .build()
-                          )
-                          setDataSource(applicationContext, uri)
-                          isLooping = true
-                          prepare()
-                          start()
-                      }
-                      player = mp
-                  } catch (_: Exception) {}
-
-                  try {
-                      @Suppress("DEPRECATION")
-                      val vib = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-                      vibrator = vib
-                      val pattern = longArrayOf(0, 600, 350)
-                      if (Build.VERSION.SDK_INT >= 26) {
-                          vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
-                      } else {
-                          @Suppress("DEPRECATION")
-                          vib.vibrate(pattern, 0)
-                      }
-                  } catch (_: Exception) {}
-              }
-
-              private fun stopRinging() {
-                  try { player?.stop() } catch (_: Exception) {}
-                  try { player?.release() } catch (_: Exception) {}
-                  player = null
-                  try { vibrator?.cancel() } catch (_: Exception) {}
-                  vibrator = null
-              }
-
-              override fun onDestroy() {
-                  stopRinging()
-                  super.onDestroy()
-              }
           }
           """.replace("__PKG__", pkg_line)
               kt_path.write_text(main_code, encoding="utf-8")
@@ -504,5 +815,5 @@ jobs:
         with:
           tag_name: latest
           name: שעון ברקוד APK
-          body: שעון מעורר אופליין עם סורק ברקוד מובנה (ZXing)
+          body: שעון מעורר אופליין עם שירות רקע, מסגרת לייזר, ניהול ברקודים ומשימות כיבוי
           files: BarcodeAlarm.apk
